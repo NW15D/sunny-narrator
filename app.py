@@ -92,6 +92,15 @@ class TranslationEngine:
     - XML validation and repair
     """
 
+    # Counters are bumped by both worker threads when PARALLEL_STAGES=2
+    # (port e4c2f50): an unlocked += loses increments under contention.
+    _stats_lock = threading.Lock()
+    # One writer of the checkpoint temp file at a time (worker or signal
+    # handler; re-entrant, the handler may interrupt a save of its own thread)
+    _checkpoint_lock = threading.RLock()
+    # Set while chunk workers run: the signal handler must not wait for them
+    workers_running = False
+
     def __init__(self, output_tfile: str, book_path: str = None):
         self.output_tfile = output_tfile
         self.book_path = book_path
@@ -323,7 +332,8 @@ class TranslationEngine:
                     # Count retry tokens if not first attempt
                     if attempt > 0:
                         retry_tokens = ta.num_tokens_in_string(temp_content)
-                        self.stats['retry_tokens'] += retry_tokens
+                        with self._stats_lock:
+                            self.stats['retry_tokens'] += retry_tokens
 
                     break
 
@@ -339,21 +349,25 @@ class TranslationEngine:
             # All retries failed — return visible placeholder instead of silent empty string
             logger.warning(f"All validation attempts failed for chunk {g_id}")
             final_content = f"<p>[TRANSLATION FAILED: chunk {g_id}]</p>"
-            self.stats['failed'] += 1
+            with self._stats_lock:
+                self.stats['failed'] += 1
             return final_content, synopsis
 
         # Empty result is a failure, not a success
         if not final_content or not final_content.strip():
             logger.warning(f"Empty translation result for chunk {g_id}")
-            self.stats['failed'] += 1
+            with self._stats_lock:
+                self.stats['failed'] += 1
             return f"<p>[TRANSLATION FAILED: chunk {g_id}]</p>", synopsis
 
         # Count successful translation
-        self.stats['successful'] += 1
+        with self._stats_lock:
+            self.stats['successful'] += 1
 
         # Count total tokens (source + target) after successful translation
         target_tokens = ta.num_tokens_in_string(final_content)
-        self.stats['total_tokens'] += source_tokens + target_tokens
+        with self._stats_lock:
+            self.stats['total_tokens'] += source_tokens + target_tokens
 
         # Log length statistics (no rechunking here - done in translate_chunk)
         target_len = len(final_content)
@@ -506,9 +520,13 @@ class TranslationEngine:
                 sequencer.wait(COMMITTED, k - 1)
             try:
                 commit_item(item, final_content, synopsis, drafted)
-            finally:
+            except BaseException:
+                # The next chunk must not commit (and checkpoint) past this one
                 if parallel:
-                    sequencer.mark(COMMITTED, k)
+                    sequencer.abort()
+                raise
+            if parallel:
+                sequencer.mark(COMMITTED, k)
 
         def commit_item(item: dict, final_content: str, synopsis: str, drafted: bool):
             nonlocal tail_written
@@ -564,16 +582,20 @@ class TranslationEngine:
         else:
             # Two workers = two chunks in flight: the next one starts as soon as
             # a worker is free, i.e. once the chunk before the previous is committed
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                futures = [pool.submit(process_item, k, item) for k, item in enumerate(all_chunks)]
-                try:
-                    for future in futures:
-                        future.result()
-                except BaseException:
-                    sequencer.abort()
-                    for future in futures:
-                        future.cancel()
-                    raise
+            self.workers_running = True
+            try:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    futures = [pool.submit(process_item, k, item) for k, item in enumerate(all_chunks)]
+                    try:
+                        for future in futures:
+                            future.result()
+                    except BaseException:
+                        sequencer.abort()
+                        for future in futures:
+                            future.cancel()
+                        raise
+            finally:
+                self.workers_running = False
 
         if book_end is None and not tail_written:
             # No chunk counts (flat sections) or a book without any text
@@ -626,9 +648,10 @@ class TranslationEngine:
         # Atomic write (temp + rename)
         temp_file = checkpoint_file + ".tmp"
         try:
-            with open(temp_file, "w", encoding="utf-8") as f:
-                json.dump(checkpoint, f, indent=2, ensure_ascii=False)
-            os.replace(temp_file, checkpoint_file)
+            with self._checkpoint_lock:
+                with open(temp_file, "w", encoding="utf-8") as f:
+                    json.dump(checkpoint, f, indent=2, ensure_ascii=False)
+                os.replace(temp_file, checkpoint_file)
             logger.debug(f"Checkpoint saved: {checkpoint_file}")
         except Exception as e:
             self.checkpoint_broken = True
@@ -711,8 +734,16 @@ def write_to_file(data, output_file: str, auto_repair_fb2: bool = False,
         for note in notes:
             logger.info(f"FB2 auto-repair: {note}")
 
-    with open(output_file, 'w', encoding='utf-8') as f:
-        f.write(content)
+    # temp + rename: a full disk or a kill leaves the previous file, not half a book
+    temp_file = output_file + ".tmp"
+    try:
+        with open(temp_file, 'w', encoding='utf-8') as f:
+            f.write(content)
+        os.replace(temp_file, output_file)
+    except BaseException:
+        if os.path.exists(temp_file):
+            os.remove(temp_file)
+        raise
 
 
 def resolve_classic_output_format(cli_value, config_value: str) -> str:
@@ -785,6 +816,12 @@ def main(fresh: bool = False):
                 logger.error(f"Failed to save checkpoint on signal {signum}: {e}")
         else:
             logger.warning(f"Received signal {signum}, exiting (checkpoint not available yet)...")
+        if engine is not None and engine.workers_running:
+            # A normal exit would wait for the chunks in flight (an LLM call
+            # lasts up to TIMEOUT_TRANSLATE); the checkpoint is saved, what they
+            # write after it is cut off by tfile_size on resume.
+            logging.shutdown()
+            os._exit(1)
         sys.exit(1)
 
     signal.signal(signal.SIGINT, _handle_shutdown)
