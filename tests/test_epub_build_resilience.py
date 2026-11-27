@@ -175,3 +175,18 @@ def test_build_output_drops_stray_markup_before_conversion(monkeypatch, tmp_path
     assert '"}' not in seen['md'], seen['md']
     assert '```' not in seen['md'], seen['md']
     assert 'хвост' in seen['md'], seen['md']
+
+
+def test_fallback_title_warns(caplog):
+    """A page that falls back to '1' must say so in the log (port d3b4b07)."""
+    import logging as _logging
+    from src import epub_writer
+
+    soup, _ = epub_writer._xml_soup('<section><p>x</p></section>')
+    converter = epub_writer._Converter(soup, {})
+    with caplog.at_level(_logging.WARNING, logger='src.epub_writer'):
+        title = converter._fallback_title()
+    assert title == '1'
+    messages = [r.getMessage().lower() for r in caplog.records
+                if r.name == 'src.epub_writer']
+    assert any('title' in m or 'fallback' in m for m in messages), messages
