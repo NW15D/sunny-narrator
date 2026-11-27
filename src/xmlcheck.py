@@ -48,7 +48,12 @@ def validate_fb2(xml_string: str) -> list:
             return [f"Schema file not found at: {schema_path}"]
 
         # Parse XML string
-        parser = etree.XMLParser(recover=False)
+        # DEF-C6: never resolve entities/DTDs (XXE, entity-expansion DoS) on
+        # untrusted input; huge_tree keeps valid books whose <binary> payloads
+        # exceed lxml's default ~10 MB text-node limit from being rejected.
+        parser = etree.XMLParser(
+            recover=False, resolve_entities=False, no_network=True, huge_tree=True
+        )
         doc = etree.fromstring(xml_string.encode('utf-8'), parser)
         
         # Validate against schema
