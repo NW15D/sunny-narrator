@@ -123,6 +123,42 @@ _RE_RAW_HTML_TAG = re.compile(r'</?(?!img\b)[a-zA-Z][a-zA-Z0-9]*(?:\s[^<>]*)?/?>
 _HTML_PLACEHOLDER_FMT = '[](sn-htmlref-{})'
 _RE_HTML_PLACEHOLDER = re.compile(r'\[\]\(sn-htmlref-(\d+)\)', re.IGNORECASE)
 
+# Calibre's inline footnote reference, the way pandoc writes it out of
+# `<sup><a href="#calibre_link-26">[8]</a></sup>`:
+#
+#     hachidan^[\[8\]](#calibre_link-26)^ de la Hermandad
+#
+# A caret, a bracketed link whose label is the footnote number (pandoc escapes
+# the label's own brackets as `\[`/`\]`), an anchor into Calibre's
+# `#calibre_link-*` page map, and the closing caret. One inline construct, not
+# a block: it sits inside a sentence and the sentence around it is translated
+# normally.
+#
+# The translation LLM drops it. In chunk 26 of Imperio-Conde the caret
+# reference to footnote 8 simply did not come back (oc/sunny-narrator#171),
+# taking both the footnote link and its number with it. The escaped label is
+# what makes the marker fragile: it does not parse as an ordinary markdown
+# link, so nothing downstream recognises it as markup and it reaches the model
+# as noise in the middle of a word.
+#
+# Anchored on `#calibre_link-` on purpose. `2^10^` is an exponent,
+# `[note](#fn1)` is the author's own link: neither is a Calibre page
+# reference, and claiming only the anchor Calibre writes is the cheapest way
+# to never eat prose. Both spellings pandoc can produce are covered —
+# `^[[8]](...)` and the escaped `^[\[8\]](...)`.
+_RE_CALIBRE_INLINE_FOOTNOTE = re.compile(
+    r'\^\[[ \t]*(?:\\?\[[ \t]*[^\[\]\n]{0,24}[ \t]*\\?\]|[^\[\]\n]{0,24})?\]'
+    r'[ \t]*\(#calibre_link-\d+\)\^'
+)
+# An empty markdown link, the same shape as the raw-HTML placeholder: nothing
+# the LLM has a prose reason to rewrite, and a placeholder lost anyway renders
+# as nothing rather than as stray visible text. The keyword is its own
+# (`sn-footref-`), so neither _RE_HTML_PLACEHOLDER nor _RE_IMG_PLACEHOLDER —
+# nor their restore stages — can claim a footnote marker, and this regex
+# cannot claim theirs.
+_FOOTNOTE_PLACEHOLDER_FMT = '[](sn-footref-{})'
+_RE_FOOTNOTE_PLACEHOLDER = re.compile(r'\[\]\(sn-footref-(\d+)\)', re.IGNORECASE)
+
 # Attributes worth carrying into Markdown, per tag. Everything else (class,
 # style, legacy link/vlink/bgcolor, scraper-generated ids) only ever reaches
 # the translation LLM as noise — see _sanitize_source_html.
@@ -833,6 +869,65 @@ def _restore_markdown_html(text: str, html_bits: list[str]) -> str:
         logger.warning(
             f"Raw HTML restoration mismatch: {len(html_bits)} protected, "
             f"{restored} restored ({len(html_bits) - restored} lost during translation)."
+        )
+
+    return text
+
+
+def _protect_markdown_footnotes(markdown_text: str) -> tuple[str, list[str]]:
+    r"""Replace Calibre's inline footnote references with placeholders.
+
+    The marker pandoc writes for `<sup><a href="#calibre_link-26">[8]</a></sup>`
+    — ``^[\[8\]](#calibre_link-26)^`` — is one inline construct inside a
+    sentence, and the translation LLM drops it: in chunk 26 of Imperio-Conde
+    the marker around footnote 8 did not come back at all
+    (oc/sunny-narrator#171), so the finished book had neither the footnote link
+    nor the number.
+
+    Swapping each marker for ``[](sn-footref-N)`` keeps it out of the model's
+    way; _restore_markdown_footnotes puts the original text back verbatim after
+    translation. Unlike the image placeholder this one is not shaped to survive
+    chunking as a block — a footnote marker is inline by definition and must
+    stay inside the sentence that carries it.
+
+    Call this before _protect_markdown_images/_protect_markdown_html: the
+    marker's bracketed label is the one piece of markup those two stages could
+    otherwise only see as prose.
+    """
+    footnotes: list[str] = []
+
+    def _replace(match: "re.Match[str]") -> str:
+        footnotes.append(match.group(0))
+        return _FOOTNOTE_PLACEHOLDER_FMT.format(len(footnotes) - 1)
+
+    return _RE_CALIBRE_INLINE_FOOTNOTE.sub(_replace, markdown_text), footnotes
+
+
+def _restore_markdown_footnotes(text: str, footnotes: list[str]) -> str:
+    """Undo _protect_markdown_footnotes after translation.
+
+    Mirrors _restore_markdown_images and _restore_markdown_html: a placeholder
+    the LLM mangled past recognition is left alone and counted, so the mismatch
+    is logged instead of a book shipping with a footnote silently missing. An
+    unrestored placeholder renders as an empty link, i.e. as nothing — the
+    reason for that placeholder shape.
+    """
+    restored = 0
+
+    def _sub(match: "re.Match[str]") -> str:
+        nonlocal restored
+        idx = int(match.group(1))
+        if 0 <= idx < len(footnotes):
+            restored += 1
+            return footnotes[idx]
+        return match.group(0)
+
+    text = _RE_FOOTNOTE_PLACEHOLDER.sub(_sub, text)
+
+    if footnotes and restored != len(footnotes):
+        logger.warning(
+            f"Footnote reference restoration mismatch: {len(footnotes)} protected, "
+            f"{restored} restored ({len(footnotes) - restored} lost during translation)."
         )
 
     return text
@@ -2236,9 +2331,15 @@ def run_pipeline(
                 logger.warning(f"Failed to get MAX_LEN_CHUNK from config, using default 6000: {e}")
                 max_chunk_size = 6000
 
+        # Inline Calibre footnote references first: `^[\[8\]](#calibre_link-26)^`
+        # is one inline construct, and the translation LLM drops it whole —
+        # the footnote link and its number leave the book (#171). Protected
+        # before the block-level stages below because that marker is the one
+        # piece of markup they would otherwise only ever see as prose.
+        protected_md, footnote_refs = _protect_markdown_footnotes(markdown_text)
         # Protect image references so the translation LLM can't drop/mangle
         # them; restored once translation is done (see _protect_markdown_images).
-        protected_md, image_refs = _protect_markdown_images(markdown_text)
+        protected_md, image_refs = _protect_markdown_images(protected_md)
         # Anything still carrying raw HTML after image protection is markup
         # too, and just as unable to survive the LLM unguarded — see
         # _protect_markdown_html.
@@ -2265,6 +2366,7 @@ def run_pipeline(
         # Unprotect in reverse order of protection.
         translated_md = _restore_markdown_html(translated_md, html_refs)
         translated_md = _restore_markdown_images(translated_md, image_refs)
+        translated_md = _restore_markdown_footnotes(translated_md, footnote_refs)
 
         if stats_out is not None:
             stats_out.total_source_len = translate_stats.total_source_len

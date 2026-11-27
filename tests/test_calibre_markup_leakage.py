@@ -26,7 +26,11 @@ from src.calibre_pipeline import (  # noqa: E402
     _PANDOC_MD_FORMAT,
     _clean_calibre_markers,
     _protect_markdown_html,
+    _protect_markdown_images,
+    _protect_markdown_footnotes,
+    _restore_markdown_footnotes,
     _restore_markdown_html,
+    _restore_markdown_images,
     _sanitize_source_html,
 )
 
@@ -208,3 +212,107 @@ def test_html_and_image_placeholders_do_not_collide():
     assert html_bits, "the span must still be protected after image protection"
     restored = _restore_markdown_images(_restore_markdown_html(step2, html_bits), images)
     assert restored == md
+
+
+
+
+# =========================================================================
+# Inline Calibre footnote references (oc/sunny-narrator#171)
+#
+# Pandoc writes Calibre's `<sup><a href="#calibre_link-26">[8]</a></sup>` as
+# an inline marker with escaped label brackets:
+#
+#     hachidan^[\[8\]](#calibre_link-26)^ de la Hermandad
+#
+# Chunk 26 of Imperio-Conde sent exactly that to the translation LLM and got
+# the sentence back with the marker gone: no footnote link, no number, and a
+# `numbers.lost` finding for an "8" the source still had.
+# =========================================================================
+
+def test_protect_and_restore_calibre_inline_footnote():
+    md = 'hachid\xe1n^[\\[8\\]](#calibre_link-26)^ de la Hermandad'
+    protected, footnotes = _protect_markdown_footnotes(md)
+
+    assert footnotes == ['^[\\[8\\]](#calibre_link-26)^']
+    assert 'calibre_link-26' not in protected
+    assert '[](sn-footref-0)' in protected
+    assert _restore_markdown_footnotes(protected, footnotes) == md
+
+
+def test_footnote_protection_covers_both_pandoc_spellings():
+    """The label may come back escaped (``^[\\[8\\]]``) or plain
+    (``^[[8]]``); both are the same Calibre reference and both must be
+    protected."""
+    md = ('a^[\\[8\\]](#calibre_link-26)^b and c^[[9]](#calibre_link-27)^d')
+    protected, footnotes = _protect_markdown_footnotes(md)
+    assert len(footnotes) == 2
+    assert 'calibre_link-2' not in protected
+    assert _restore_markdown_footnotes(protected, footnotes) == md
+
+
+def test_footnote_protection_leaves_prose_alone():
+    """`2^10^` is an exponent, `[note](#fn1)` is the author's own link: neither
+    is a Calibre page reference, so neither is claimed."""
+    md = 'Un exponente 2^10^ y una nota del autor [asi](#fn1) se quedan igual.'
+    protected, footnotes = _protect_markdown_footnotes(md)
+    assert footnotes == []
+    assert protected == md
+
+
+def test_footnote_placeholder_does_not_collide_with_the_other_two():
+    """A footnote marker must not be eaten by the image/html protectors, and
+    their placeholders must not be eaten by the footnote restorer."""
+    md = ('Texto^[\\[8\\]](#calibre_link-26)^ con ![mapa](images/m.png) '
+          'y <span id="x">nota</span>.')
+    step1, footnotes = _protect_markdown_footnotes(md)
+    step2, images = _protect_markdown_images(step1)
+    step3, html_bits = _protect_markdown_html(step2)
+
+    # the span contributes two bits, its opening and its closing tag
+    assert len(footnotes) == 1 and len(images) == 1 and len(html_bits) == 2
+    assert step3.count('sn-footref-0') == 1
+    assert step3.count('sn-imgref-0') == 1
+    assert step3.count('sn-htmlref-0') == 1
+    assert step3.count('sn-htmlref-1') == 1
+
+    restored = _restore_markdown_footnotes(
+        _restore_markdown_images(_restore_markdown_html(step3, html_bits), images),
+        footnotes)
+    assert restored == md
+
+
+def test_restore_footnote_warns_when_the_llm_lost_the_placeholder(caplog):
+    """Same contract as images and raw HTML: a placeholder the LLM mangled is
+    left alone and counted, never dropped in silence."""
+    import logging
+
+    protected, footnotes = _protect_markdown_footnotes(
+        'a^[\\[8\\]](#calibre_link-26)^b')
+    mangled = protected.replace('sn-footref-0', 'sn-foot-ref-0 (garbled)')
+
+    with caplog.at_level(logging.WARNING, logger='src.calibre_pipeline'):
+        restored = _restore_markdown_footnotes(mangled, footnotes)
+
+    assert 'calibre_link-26' not in restored
+    messages = [r.getMessage() for r in caplog.records
+                if r.name == 'src.calibre_pipeline']
+    assert any('footnote' in m.lower() and 'mismatch' in m.lower()
+               for m in messages)
+
+
+def test_run_pipeline_wires_footnote_protection_around_translation():
+    """The protection only pays off if run_pipeline actually calls it: the
+    three helper tests above would keep passing with the wiring deleted."""
+    import inspect
+    from src.calibre_pipeline import run_pipeline
+
+    source = inspect.getsource(run_pipeline)
+    protect = source.find('_protect_markdown_footnotes(')
+    translate = source.find('translated_md = translate_chunks(')
+    restore = source.find('_restore_markdown_footnotes(')
+
+    assert protect != -1, 'run_pipeline no longer protects footnote markers'
+    assert restore != -1, 'run_pipeline no longer restores footnote markers'
+    assert protect < translate < restore, (
+        'footnote protection must wrap the translate_chunks call: '
+        f'protect={protect} translate={translate} restore={restore}')
