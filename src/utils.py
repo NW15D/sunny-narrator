@@ -1164,8 +1164,15 @@ class TranslationPipeline:
         # for FB2 ("xml" style): it appends missing </p> at the end of the
         # chunk and wraps poems in <p>; the classic pipeline rebalances
         # translated chunks locally (fb2_structure.repair_fragment) instead.
+        # markdown=True: the Calibre pipeline translates a Markdown stream,
+        # where a missing <p> is normal. Wrapping it in <p> turned every ATX
+        # heading into paragraph text, so pandoc emitted no <h*>, the EPUB TOC
+        # collapsed to one navPoint and chapter titles became
+        # "<title>Unknown</title>" (RC-1, rv-001). Do NOT switch
+        # context.style to 'xml' instead: get_prompt(f"user_{style}") would
+        # then pick the XML prompts for the whole Calibre path.
         if context.style != 'xml':
-            text = post_process_p_tags(text)
+            text = post_process_p_tags(text, markdown=True)
         
         # Retry if text became empty after remove_tags
         if (not text or len(text.strip()) == 0) and tokens_used > 0:
@@ -1928,19 +1935,28 @@ def _detect_language_mismatch(text: str, expected_lang: str, source_text: str) -
     """
     Whether the "translation" is still the source text (the model echoed or
     skipped it), for any target language: more than half of its ordinary
-    words also occur in the source (_source_word_share). A Cyrillic target
-    with Cyrillic letters in the text counts as translated.
+    words also occur in the source (_source_word_share).
+
+    The word-share test runs first, and the "a Cyrillic target with Cyrillic
+    letters counts as translated" short-circuit only answers when that test
+    is inconclusive (text too short to judge). The old order let the
+    short-circuit veto real evidence: for ru->ru — e.g. a previously produced
+    *_ru file fed back in — the words are *supposed* to be identical, so
+    "it is Cyrillic" can never separate a translation from an echo, and the
+    echo defence was structurally disabled (RC-5c). ``share`` is None for
+    short texts, which is the case the short-circuit was written for (names
+    and tags must not look like an untranslated chunk).
     """
     if not text or not source_text:
-        return False
-    code = lexicon.lang_code(expected_lang)
-    if code in _CYRILLIC_TARGETS and any('\u0400' <= ch <= '\u04ff' for ch in text):
         return False
     share = _source_word_share(text, source_text)
     if share is not None and share > 0.5:
         logger.warning(f"Language mismatch detected: expected {expected_lang}, "
                        f"{share:.0%} of the words are the source's")
         return True
+    code = lexicon.lang_code(expected_lang)
+    if code in _CYRILLIC_TARGETS and any('\u0400' <= ch <= '\u04ff' for ch in text):
+        return False
     return False
 
 
