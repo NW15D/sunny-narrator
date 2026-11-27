@@ -23,6 +23,7 @@ __all__ = [
 ]
 
 import hashlib
+import html
 import json
 import os
 import re
@@ -442,9 +443,8 @@ def convert_to_markdown(input_path: str) -> tuple[str, dict]:
             try:
                 _run_command(cmd, timeout=calibre_timeout)
             except subprocess.CalledProcessError as e:
-                stderr = e.stderr if e.stderr else "Unknown error"
-                stderr = stderr[:500]  # Limit for readability
-                raise ValueError(f"Calibre conversion failed: {stderr}")
+                raise ValueError(
+                    f"Calibre conversion failed: {_stderr_excerpt(e.stderr)}")
             except subprocess.TimeoutExpired:
                 raise ValueError(f"Calibre conversion timed out (>{calibre_timeout}s)")
 
@@ -1515,6 +1515,54 @@ def _markdown_to_html_file(
             f.write('\n')
 
 
+_FENCE_LINE_RE = re.compile(r'^[ \t]*(?:```|~~~)[\w-]*[ \t]*$')
+_JSON_TAIL_LINE_RE = re.compile(r'^[ \t]*"\}[ \t]*$')
+
+
+def _drop_stray_llm_markup(markdown_text: str) -> str:
+    """Remnants of a JSON answer in the translated book: a line that is only
+    `"}` and a code-fence line that never closes. A lone fence makes pandoc
+    turn everything after it into one <pre><code>, and Calibre cannot split a
+    <pre> (SplitError "Could not find reasonable point at which to split"), so
+    the EPUB was not built (1exodus, 2026-10-24: three 200 KB <pre> blocks)."""
+    lines = markdown_text.split('\n')
+    drop = {i for i, line in enumerate(lines) if _JSON_TAIL_LINE_RE.match(line)}
+    opened = None
+    for i, line in enumerate(lines):
+        if i in drop or not _FENCE_LINE_RE.match(line):
+            continue
+        opened = i if opened is None else None
+    if opened is not None:
+        drop.add(opened)
+    if not drop:
+        return markdown_text
+    _init_logger()
+    logger.warning(f"Dropped {len(drop)} stray line(s) of a JSON answer or an unclosed code fence "
+                   f"from the translated markdown (lines {sorted(i + 1 for i in drop)[:10]})")
+    return '\n'.join(line for i, line in enumerate(lines) if i not in drop)
+
+
+def _stderr_excerpt(stderr: Optional[str], limit: int = 1500) -> str:
+    """The end of a tool's stderr: a Python traceback names its error in the
+    last line, and the first 500 characters cut it off."""
+    text = (stderr or "Unknown error").strip()
+    return text if len(text) <= limit else "..." + text[-limit:]
+
+
+def _wrap_html_document(html_path: str, title: str) -> None:
+    """Put the pandoc fragments of html_path into a document with a <head>.
+    Without a <title> Calibre writes `<title>Unknown</title>` into every file
+    it splits the EPUB into (checked: 40 of 40 files without, the book title in
+    40 of 40 with)."""
+    with open(html_path, 'r', encoding='utf-8') as f:
+        body = f.read()
+    with open(html_path, 'w', encoding='utf-8') as f:
+        f.write('<!DOCTYPE html>\n<html><head><meta charset="utf-8">'
+                f'<title>{html.escape(title or "Book", quote=False)}</title></head>\n<body>\n')
+        f.write(body)
+        f.write('\n</body></html>\n')
+
+
 def build_output(
     translated_md: str,
     output_format: str,
@@ -1651,7 +1699,10 @@ def build_output(
 
             # Add metadata as title page
             title_html = _generate_title_page(metadata)
-            full_markdown = f"{title_html}\n\n{translated_md}"
+            # A stray code fence or a `"}` line from a JSON answer turns the
+            # rest of the book into one <pre> that Calibre cannot split, so the
+            # EPUB was never built (see _drop_stray_llm_markup).
+            full_markdown = f"{title_html}\n\n{_drop_stray_llm_markup(translated_md)}"
 
             # Step 1: Convert Markdown to HTML (batched, file-to-file, with a
             # real timeout — see _markdown_to_html_file for why the old
@@ -1669,6 +1720,9 @@ def build_output(
                     batch_chars=int(getattr(config, 'pandoc_batch_chars', 200000)),
                     timeout=int(getattr(config, 'pandoc_timeout', 900)),
                 )
+                _wrap_html_document(
+                    html_path,
+                    metadata.get('title') or metadata.get('title_original') or '')
             except Exception as e:
                 # pandoc missing, or every batch failed/timed out: Calibre
                 # understands markdown input natively, so feed it the raw
@@ -1730,11 +1784,19 @@ def build_output(
 
             calibre_timeout = int(getattr(config, 'calibre_timeout', 1800))
             try:
-                _run_command(cmd, timeout=calibre_timeout)
+                try:
+                    _run_command(cmd, timeout=calibre_timeout)
+                except subprocess.CalledProcessError as e:
+                    if output_format != 'epub' or 'SplitError' not in (e.stderr or ''):
+                        raise
+                    # an HTML block that cannot be split (a huge <pre> or table):
+                    # a book with one big file is better than no book
+                    logger.warning("Calibre could not split the HTML into EPUB files "
+                                   "(SplitError); retrying without splitting (--flow-size 0).")
+                    _run_command(cmd + ["--flow-size", "0"], timeout=calibre_timeout)
             except subprocess.CalledProcessError as e:
-                stderr = e.stderr if e.stderr else "Unknown error"
-                stderr = stderr[:500]  # Limit for readability
-                raise ValueError(f"Calibre output conversion failed: {stderr}")
+                raise ValueError(
+                    f"Calibre output conversion failed: {_stderr_excerpt(e.stderr)}")
             except subprocess.TimeoutExpired:
                 raise ValueError(f"Calibre output conversion timed out (>{calibre_timeout}s)")
 
