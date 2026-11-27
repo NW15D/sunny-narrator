@@ -13,11 +13,11 @@ _DIVIDER_RE = re.compile(r'^\s*(?:\*\s*){3,}$|^\s*(?:-\s*){3,}$|^\s*(?:_\s*){3,}
 # A scene break is not always three marks: a typeset book writes it as a
 # paragraph of a single non-breaking space ('<p>&#160;</p>'), and a one-sign
 # ornament ('*', '❦', '⁂', '‡') is the same break in a book that uses one.
-# These are the signs such a paragraph may consist of — the sign set of the
-# regex structure_check used to count with (`*`, `_`, `-`, `⁂`, `❦`, `•`), plus
-# `‡`, the double dagger an ornament is set in. Both sides now read this one set
-# (structure_check.breaks calls is_source_break), so the rewriting side and the
-# counting side cannot disagree. A letter or a digit anywhere means prose.
+# These are the signs such a paragraph may consist of — the classic ornament
+# set (`*`, `_`, `-`, `⁂`, `❦`, `•`), plus `‡`, the double dagger an ornament
+# is set in. Any counting side must read this same set (via is_source_break),
+# so the rewriting side and the counting side cannot disagree. A letter or a
+# digit anywhere means prose.
 _BREAK_CHARS = frozenset('*_-⁂❦•‡')
 # Signs that may stand ALONE as a break: the ornaments, and the asterisk — a
 # lone '*' line is what the translation model writes for a break it kept, so
@@ -39,13 +39,12 @@ _BREAK_NBSP = frozenset('\xa0\u2007\u202f')
 def is_source_break(text: str) -> bool:
     """True when a whole source paragraph is a scene break — the counting side's shape.
 
-    ``structure_check._BREAK_RE`` counts a paragraph when it has no letter and no
-    digit and consists of whitespace, '&#160;' (which the reader has already
-    unescaped back into a non-breaking space) and the ornament signs. This
-    predicate is that same shape over the text of an HTML ``<p>``, so the breaks
-    the report will count in the source are exactly the ones the pipeline turns
-    into ``<hr />`` before pandoc — a count of fifty cannot meet a protection of
-    forty-seven (issue #169).
+    A break paragraph has no letter and no digit and consists of whitespace,
+    '&#160;' (which the reader has already unescaped back into a non-breaking
+    space) and the ornament signs. This predicate reads that shape over the
+    text of an HTML ``<p>``, so the breaks counted in the source are exactly
+    the ones the pipeline turns into ``<hr />`` before pandoc — a count of
+    fifty cannot meet a protection of forty-seven (issue #169).
 
     Any count of the signs is allowed here, because in the source they are
     authored markup rather than Markdown syntax: '❦ ❦ ❦', '*', '—' is not in the

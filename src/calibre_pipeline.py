@@ -136,7 +136,7 @@ _RE_HTML_PLACEHOLDER = re.compile(r'\[\]\(sn-htmlref-(\d+)\)', re.IGNORECASE)
 # normally.
 #
 # The translation LLM drops it. In chunk 26 of Imperio-Conde the caret
-# reference to footnote 8 simply did not come back (oc/sunny-narrator#171),
+# reference to footnote 8 simply did not come back (issue #171),
 # taking both the footnote link and its number with it. The escaped label is
 # what makes the marker fragile: it does not parse as an ordinary markdown
 # link, so nothing downstream recognises it as markup and it reaches the model
@@ -962,7 +962,7 @@ def _protect_markdown_footnotes(markdown_text: str) -> tuple[str, list[str]]:
     — ``^[\[8\]](#calibre_link-26)^`` — is one inline construct inside a
     sentence, and the translation LLM drops it: in chunk 26 of Imperio-Conde
     the marker around footnote 8 did not come back at all
-    (oc/sunny-narrator#171), so the finished book had neither the footnote link
+    (issue #171), so the finished book had neither the footnote link
     nor the number.
 
     Swapping each marker for ``[](sn-footref-N)`` keeps it out of the model's

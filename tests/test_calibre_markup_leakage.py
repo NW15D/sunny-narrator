@@ -217,7 +217,7 @@ def test_html_and_image_placeholders_do_not_collide():
 
 
 # =========================================================================
-# Inline Calibre footnote references (oc/sunny-narrator#171)
+# Inline Calibre footnote references (issue #171)
 #
 # Pandoc writes Calibre's `<sup><a href="#calibre_link-26">[8]</a></sup>` as
 # an inline marker with escaped label brackets:
