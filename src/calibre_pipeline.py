@@ -541,6 +541,14 @@ def convert_to_markdown(input_path: str) -> tuple[str, dict]:
                 # Markdown round-trip — see _sanitize_source_html for why this
                 # has to happen here and not after translation.
                 html_content = _sanitize_source_html(html_content)
+                # Scene breaks the source writes as a paragraph of one nbsp or
+                # one ornament become the canonical <hr /> here, while they are
+                # still markup: after pandoc they are a paragraph of text, and
+                # the translation LLM drops a paragraph with nothing to
+                # translate (issue #169: 50 breaks in, 3 out). After the
+                # sanitizer, not before — the aria-hidden ornaments it drops
+                # are the duplicate of a rule that already carries the break.
+                html_content = _rewrite_source_breaks(html_content)
             
             if not html_content:
                 raise ValueError("No HTML content found in HTMLZ")
@@ -681,6 +689,79 @@ def _sanitize_source_html(html: str) -> str:
         return str(soup)
     except Exception as e:
         logger.warning(f"Source HTML sanitizing failed ({e}); using HTML as-is")
+        return html
+
+
+def _rewrite_source_breaks(html: str) -> str:
+    """Rewrite the source's own scene-break paragraphs as a canonical ``<hr />``.
+
+    The author's break reaches the pipeline in one of two shapes: a paragraph of
+    a single non-breaking space (``<p>&#160;</p>``, 49 of them in the conde8
+    book) or a paragraph of one ornament sign (``<p>❦</p>``, ``<p>‡</p>``).
+    Pandoc writes either one as a Markdown paragraph of that single character,
+    which is not text anyone can translate: the model drops it, and the finished
+    book loses the division of scenes — 50 breaks in the source against 3 in the
+    translation (issue #169).
+
+    The fix is to hand pandoc a shape it reads structurally instead. ``<hr />``
+    goes through the Markdown pass as a horizontal rule, and the rest of the
+    chain already protects it: ``markdown_utils.normalize_markdown_dividers``
+    canonicalises it, ``_protect_markdown_html`` swaps it for a placeholder
+    before the LLM sees it, and ``_restore_markdown_html`` puts it back. One
+    break shape, one protection — not a second mechanism beside the existing
+    one (invariant 1 of the ticket).
+
+    Runs after ``_sanitize_source_html`` on purpose: the ``aria-hidden``
+    ornaments that sanitizer drops are the decoration drawn next to a rule that
+    already carries the break, and rewriting them first would turn every one of
+    them into a second rule.
+
+    Only a ``<p>`` whose whole text is the break is rewritten — a paragraph
+    with a letter or a digit in it is prose, and a predicate that is not the
+    source of truth for that distinction would eat a real paragraph of the
+    book. ``markdown_utils.is_source_break`` is that source of truth, and it
+    is the one predicate the pipeline reads, so what the report counts and what
+    the rewriting puts back cannot disagree.
+
+    Never raises: a book with unparseable HTML should still translate, just with
+    the breaks left as paragraphs, so any failure returns the input unchanged.
+    """
+    if not html or not html.strip():
+        return html
+
+    try:
+        from bs4 import BeautifulSoup
+    except ImportError:
+        logger.warning("beautifulsoup4 unavailable; skipping source break rewriting")
+        return html
+
+    try:
+        soup = BeautifulSoup(html, 'html.parser')
+        rewritten = 0
+        for tag in soup.find_all('p'):
+            # Content-bearing children mean the paragraph is not a bare glyph:
+            # '<p>&#160;<img/></p>' would lose the image to a rule, and an
+            # anchor or a <br> is structure of its own. Emphasis (<em>, <b>,
+            # <i>) is not in the list — an ornament set in italics is still the
+            # ornament, and get_text() reads it as one.
+            if tag.find(['img', 'a', 'br', 'hr', 'svg', 'audio', 'video', 'object']):
+                continue
+            if not markdown_utils.is_source_break(tag.get_text()):
+                continue
+            # A paragraph inside a list item or a table cell is layout, not a
+            # division of scenes: a lone '*' there is a footnote mark and a
+            # nbsp is a spacer, and turning either into a rule would put a rule
+            # inside the list or the table.
+            if tag.find_parent(['li', 'td', 'th']):
+                continue
+            tag.replace_with(soup.new_tag('hr'))
+            rewritten += 1
+        if not rewritten:
+            return html
+        logger.info(f"Rewrote scene-break paragraphs of the source as <hr />: {rewritten}")
+        return str(soup)
+    except Exception as e:
+        logger.warning(f"Source break rewriting failed ({e}); using HTML as-is")
         return html
 
 
