@@ -22,6 +22,8 @@ __all__ = [
     'validate_output',
 ]
 
+import hashlib
+import html
 import json
 import os
 import re
@@ -122,6 +124,42 @@ _RE_RAW_HTML_TAG = re.compile(r'</?(?!img\b)[a-zA-Z][a-zA-Z0-9]*(?:\s[^<>]*)?/?>
 _HTML_PLACEHOLDER_FMT = '[](sn-htmlref-{})'
 _RE_HTML_PLACEHOLDER = re.compile(r'\[\]\(sn-htmlref-(\d+)\)', re.IGNORECASE)
 
+# Calibre's inline footnote reference, the way pandoc writes it out of
+# `<sup><a href="#calibre_link-26">[8]</a></sup>`:
+#
+#     hachidan^[\[8\]](#calibre_link-26)^ de la Hermandad
+#
+# A caret, a bracketed link whose label is the footnote number (pandoc escapes
+# the label's own brackets as `\[`/`\]`), an anchor into Calibre's
+# `#calibre_link-*` page map, and the closing caret. One inline construct, not
+# a block: it sits inside a sentence and the sentence around it is translated
+# normally.
+#
+# The translation LLM drops it. In chunk 26 of Imperio-Conde the caret
+# reference to footnote 8 simply did not come back (issue #171),
+# taking both the footnote link and its number with it. The escaped label is
+# what makes the marker fragile: it does not parse as an ordinary markdown
+# link, so nothing downstream recognises it as markup and it reaches the model
+# as noise in the middle of a word.
+#
+# Anchored on `#calibre_link-` on purpose. `2^10^` is an exponent,
+# `[note](#fn1)` is the author's own link: neither is a Calibre page
+# reference, and claiming only the anchor Calibre writes is the cheapest way
+# to never eat prose. Both spellings pandoc can produce are covered —
+# `^[[8]](...)` and the escaped `^[\[8\]](...)`.
+_RE_CALIBRE_INLINE_FOOTNOTE = re.compile(
+    r'\^\[[ \t]*(?:\\?\[[ \t]*[^\[\]\n]{0,24}[ \t]*\\?\]|[^\[\]\n]{0,24})?\]'
+    r'[ \t]*\(#calibre_link-\d+\)\^'
+)
+# An empty markdown link, the same shape as the raw-HTML placeholder: nothing
+# the LLM has a prose reason to rewrite, and a placeholder lost anyway renders
+# as nothing rather than as stray visible text. The keyword is its own
+# (`sn-footref-`), so neither _RE_HTML_PLACEHOLDER nor _RE_IMG_PLACEHOLDER —
+# nor their restore stages — can claim a footnote marker, and this regex
+# cannot claim theirs.
+_FOOTNOTE_PLACEHOLDER_FMT = '[](sn-footref-{})'
+_RE_FOOTNOTE_PLACEHOLDER = re.compile(r'\[\]\(sn-footref-(\d+)\)', re.IGNORECASE)
+
 # Attributes worth carrying into Markdown, per tag. Everything else (class,
 # style, legacy link/vlink/bgcolor, scraper-generated ids) only ever reaches
 # the translation LLM as noise — see _sanitize_source_html.
@@ -163,6 +201,9 @@ class TranslationStats:
     total_target_len: int = 0
     total_chunks: int = 0
     failed_chunks: int = 0
+    # A checkpoint save failed: the run continued, but resume protection was
+    # lost and the summary must say so (port c169697, DEF-C5).
+    checkpoint_broken: bool = False
 
 
 @dataclass
@@ -402,9 +443,8 @@ def convert_to_markdown(input_path: str) -> tuple[str, dict]:
             try:
                 _run_command(cmd, timeout=calibre_timeout)
             except subprocess.CalledProcessError as e:
-                stderr = e.stderr if e.stderr else "Unknown error"
-                stderr = stderr[:500]  # Limit for readability
-                raise ValueError(f"Calibre conversion failed: {stderr}")
+                raise ValueError(
+                    f"Calibre conversion failed: {_stderr_excerpt(e.stderr)}")
             except subprocess.TimeoutExpired:
                 raise ValueError(f"Calibre conversion timed out (>{calibre_timeout}s)")
 
@@ -501,6 +541,14 @@ def convert_to_markdown(input_path: str) -> tuple[str, dict]:
                 # Markdown round-trip — see _sanitize_source_html for why this
                 # has to happen here and not after translation.
                 html_content = _sanitize_source_html(html_content)
+                # Scene breaks the source writes as a paragraph of one nbsp or
+                # one ornament become the canonical <hr /> here, while they are
+                # still markup: after pandoc they are a paragraph of text, and
+                # the translation LLM drops a paragraph with nothing to
+                # translate (issue #169: 50 breaks in, 3 out). After the
+                # sanitizer, not before — the aria-hidden ornaments it drops
+                # are the duplicate of a rule that already carries the break.
+                html_content = _rewrite_source_breaks(html_content)
             
             if not html_content:
                 raise ValueError("No HTML content found in HTMLZ")
@@ -641,6 +689,79 @@ def _sanitize_source_html(html: str) -> str:
         return str(soup)
     except Exception as e:
         logger.warning(f"Source HTML sanitizing failed ({e}); using HTML as-is")
+        return html
+
+
+def _rewrite_source_breaks(html: str) -> str:
+    """Rewrite the source's own scene-break paragraphs as a canonical ``<hr />``.
+
+    The author's break reaches the pipeline in one of two shapes: a paragraph of
+    a single non-breaking space (``<p>&#160;</p>``, 49 of them in the conde8
+    book) or a paragraph of one ornament sign (``<p>❦</p>``, ``<p>‡</p>``).
+    Pandoc writes either one as a Markdown paragraph of that single character,
+    which is not text anyone can translate: the model drops it, and the finished
+    book loses the division of scenes — 50 breaks in the source against 3 in the
+    translation (issue #169).
+
+    The fix is to hand pandoc a shape it reads structurally instead. ``<hr />``
+    goes through the Markdown pass as a horizontal rule, and the rest of the
+    chain already protects it: ``markdown_utils.normalize_markdown_dividers``
+    canonicalises it, ``_protect_markdown_html`` swaps it for a placeholder
+    before the LLM sees it, and ``_restore_markdown_html`` puts it back. One
+    break shape, one protection — not a second mechanism beside the existing
+    one (invariant 1 of the ticket).
+
+    Runs after ``_sanitize_source_html`` on purpose: the ``aria-hidden``
+    ornaments that sanitizer drops are the decoration drawn next to a rule that
+    already carries the break, and rewriting them first would turn every one of
+    them into a second rule.
+
+    Only a ``<p>`` whose whole text is the break is rewritten — a paragraph
+    with a letter or a digit in it is prose, and a predicate that is not the
+    source of truth for that distinction would eat a real paragraph of the
+    book. ``markdown_utils.is_source_break`` is that source of truth, and it
+    is the one predicate the pipeline reads, so what the report counts and what
+    the rewriting puts back cannot disagree.
+
+    Never raises: a book with unparseable HTML should still translate, just with
+    the breaks left as paragraphs, so any failure returns the input unchanged.
+    """
+    if not html or not html.strip():
+        return html
+
+    try:
+        from bs4 import BeautifulSoup
+    except ImportError:
+        logger.warning("beautifulsoup4 unavailable; skipping source break rewriting")
+        return html
+
+    try:
+        soup = BeautifulSoup(html, 'html.parser')
+        rewritten = 0
+        for tag in soup.find_all('p'):
+            # Content-bearing children mean the paragraph is not a bare glyph:
+            # '<p>&#160;<img/></p>' would lose the image to a rule, and an
+            # anchor or a <br> is structure of its own. Emphasis (<em>, <b>,
+            # <i>) is not in the list — an ornament set in italics is still the
+            # ornament, and get_text() reads it as one.
+            if tag.find(['img', 'a', 'br', 'hr', 'svg', 'audio', 'video', 'object']):
+                continue
+            if not markdown_utils.is_source_break(tag.get_text()):
+                continue
+            # A paragraph inside a list item or a table cell is layout, not a
+            # division of scenes: a lone '*' there is a footnote mark and a
+            # nbsp is a spacer, and turning either into a rule would put a rule
+            # inside the list or the table.
+            if tag.find_parent(['li', 'td', 'th']):
+                continue
+            tag.replace_with(soup.new_tag('hr'))
+            rewritten += 1
+        if not rewritten:
+            return html
+        logger.info(f"Rewrote scene-break paragraphs of the source as <hr />: {rewritten}")
+        return str(soup)
+    except Exception as e:
+        logger.warning(f"Source break rewriting failed ({e}); using HTML as-is")
         return html
 
 
@@ -834,6 +955,65 @@ def _restore_markdown_html(text: str, html_bits: list[str]) -> str:
     return text
 
 
+def _protect_markdown_footnotes(markdown_text: str) -> tuple[str, list[str]]:
+    r"""Replace Calibre's inline footnote references with placeholders.
+
+    The marker pandoc writes for `<sup><a href="#calibre_link-26">[8]</a></sup>`
+    — ``^[\[8\]](#calibre_link-26)^`` — is one inline construct inside a
+    sentence, and the translation LLM drops it: in chunk 26 of Imperio-Conde
+    the marker around footnote 8 did not come back at all
+    (issue #171), so the finished book had neither the footnote link
+    nor the number.
+
+    Swapping each marker for ``[](sn-footref-N)`` keeps it out of the model's
+    way; _restore_markdown_footnotes puts the original text back verbatim after
+    translation. Unlike the image placeholder this one is not shaped to survive
+    chunking as a block — a footnote marker is inline by definition and must
+    stay inside the sentence that carries it.
+
+    Call this before _protect_markdown_images/_protect_markdown_html: the
+    marker's bracketed label is the one piece of markup those two stages could
+    otherwise only see as prose.
+    """
+    footnotes: list[str] = []
+
+    def _replace(match: "re.Match[str]") -> str:
+        footnotes.append(match.group(0))
+        return _FOOTNOTE_PLACEHOLDER_FMT.format(len(footnotes) - 1)
+
+    return _RE_CALIBRE_INLINE_FOOTNOTE.sub(_replace, markdown_text), footnotes
+
+
+def _restore_markdown_footnotes(text: str, footnotes: list[str]) -> str:
+    """Undo _protect_markdown_footnotes after translation.
+
+    Mirrors _restore_markdown_images and _restore_markdown_html: a placeholder
+    the LLM mangled past recognition is left alone and counted, so the mismatch
+    is logged instead of a book shipping with a footnote silently missing. An
+    unrestored placeholder renders as an empty link, i.e. as nothing — the
+    reason for that placeholder shape.
+    """
+    restored = 0
+
+    def _sub(match: "re.Match[str]") -> str:
+        nonlocal restored
+        idx = int(match.group(1))
+        if 0 <= idx < len(footnotes):
+            restored += 1
+            return footnotes[idx]
+        return match.group(0)
+
+    text = _RE_FOOTNOTE_PLACEHOLDER.sub(_sub, text)
+
+    if footnotes and restored != len(footnotes):
+        logger.warning(
+            f"Footnote reference restoration mismatch: {len(footnotes)} protected, "
+            f"{restored} restored ({len(footnotes) - restored} lost during translation)."
+        )
+
+    return text
+
+
 def translate_chunks(
     markdown_text: str,
     max_chunk_size: int = 6000,
@@ -933,6 +1113,9 @@ def translate_chunks(
     translated_parts = []
     outline_text = ""  # Context for next chunk
     failed_chunks = 0  # Track chunks that failed translation
+    # Set when a checkpoint save fails; the run continues, but the degraded
+    # resume protection must show up in the summary, not vanish (DEF-C5).
+    checkpoint_broken = False
 
     # D5: checkpoint/resume support (per-chunk persistence)
     checkpoint_mgr = CheckpointManager(checkpoint_file) if checkpoint_file else None
@@ -948,6 +1131,13 @@ def translate_chunks(
         max_chunk_size=max_chunk_size,
         source_lang=source_lang,
         target_lang=target_lang,
+        # Everything that changes the prompts has to change the digest too, or
+        # a run under different conditions silently resumes onto the chunks of
+        # another mode (port c169697, DEF-C3: country and fast_mode were the
+        # holes; style is cheap to include for the day it is passed through).
+        country=country,
+        fast_mode=fast_mode,
+        style=style,
     )
     session_terms = []  # dictionary entries found by an interrupted run
     if checkpoint_mgr is not None:
@@ -1076,7 +1266,7 @@ def translate_chunks(
                 sequencer.mark(COMMITTED, i)
 
     def commit_chunk(i, chunk, translation, candidates, drafted):
-        nonlocal failed_chunks, total_source_len, total_target_len
+        nonlocal failed_chunks, total_source_len, total_target_len, checkpoint_broken
         chunk_failed = False  # H3: failed chunks must not advance the checkpoint
         if translation is not None:
             # Validate translation length
@@ -1133,7 +1323,7 @@ def translate_chunks(
         if checkpoint_mgr is not None and not chunk_failed:
             saved_outline, saved_terms = draft_state.pop(i, (
                 outline_text, vocab_manager.session_candidates if vocab_manager is not None else []))
-            checkpoint_mgr.save(
+            saved_ok = checkpoint_mgr.save(
                 chunk_id=i,
                 section_idx=0,
                 chunk_idx=i,
@@ -1153,7 +1343,13 @@ def translate_chunks(
                     'session_terms': saved_terms,
                 },
             )
-
+            if not saved_ok:
+                if not checkpoint_broken:
+                    logger.warning(
+                        f"Checkpoint save failed after chunk {i + 1}/{total_chunks}: "
+                        f"the run continues, but a crash from here on resumes from the "
+                        f"last saved chunk - resume protection is degraded (see the log above)")
+                checkpoint_broken = True
     if not parallel:
         for i, chunk in enumerate(chunks):
             if i >= start_idx:  # earlier chunks were translated before the checkpoint
@@ -1199,6 +1395,7 @@ def translate_chunks(
         stats_out.total_target_len = total_target_len
         stats_out.total_chunks = total_chunks
         stats_out.failed_chunks = failed_chunks
+        stats_out.checkpoint_broken = checkpoint_broken
 
     # Reassemble translated text
     translated_text = '\n\n'.join(translated_parts)
@@ -1316,6 +1513,54 @@ def _markdown_to_html_file(
         with open(html_path, 'a', encoding='utf-8') as f:
             f.write(batch_html)
             f.write('\n')
+
+
+_FENCE_LINE_RE = re.compile(r'^[ \t]*(?:```|~~~)[\w-]*[ \t]*$')
+_JSON_TAIL_LINE_RE = re.compile(r'^[ \t]*"\}[ \t]*$')
+
+
+def _drop_stray_llm_markup(markdown_text: str) -> str:
+    """Remnants of a JSON answer in the translated book: a line that is only
+    `"}` and a code-fence line that never closes. A lone fence makes pandoc
+    turn everything after it into one <pre><code>, and Calibre cannot split a
+    <pre> (SplitError "Could not find reasonable point at which to split"), so
+    the EPUB was not built (1exodus, 2026-10-24: three 200 KB <pre> blocks)."""
+    lines = markdown_text.split('\n')
+    drop = {i for i, line in enumerate(lines) if _JSON_TAIL_LINE_RE.match(line)}
+    opened = None
+    for i, line in enumerate(lines):
+        if i in drop or not _FENCE_LINE_RE.match(line):
+            continue
+        opened = i if opened is None else None
+    if opened is not None:
+        drop.add(opened)
+    if not drop:
+        return markdown_text
+    _init_logger()
+    logger.warning(f"Dropped {len(drop)} stray line(s) of a JSON answer or an unclosed code fence "
+                   f"from the translated markdown (lines {sorted(i + 1 for i in drop)[:10]})")
+    return '\n'.join(line for i, line in enumerate(lines) if i not in drop)
+
+
+def _stderr_excerpt(stderr: Optional[str], limit: int = 1500) -> str:
+    """The end of a tool's stderr: a Python traceback names its error in the
+    last line, and the first 500 characters cut it off."""
+    text = (stderr or "Unknown error").strip()
+    return text if len(text) <= limit else "..." + text[-limit:]
+
+
+def _wrap_html_document(html_path: str, title: str) -> None:
+    """Put the pandoc fragments of html_path into a document with a <head>.
+    Without a <title> Calibre writes `<title>Unknown</title>` into every file
+    it splits the EPUB into (checked: 40 of 40 files without, the book title in
+    40 of 40 with)."""
+    with open(html_path, 'r', encoding='utf-8') as f:
+        body = f.read()
+    with open(html_path, 'w', encoding='utf-8') as f:
+        f.write('<!DOCTYPE html>\n<html><head><meta charset="utf-8">'
+                f'<title>{html.escape(title or "Book", quote=False)}</title></head>\n<body>\n')
+        f.write(body)
+        f.write('\n</body></html>\n')
 
 
 def build_output(
@@ -1454,7 +1699,10 @@ def build_output(
 
             # Add metadata as title page
             title_html = _generate_title_page(metadata)
-            full_markdown = f"{title_html}\n\n{translated_md}"
+            # A stray code fence or a `"}` line from a JSON answer turns the
+            # rest of the book into one <pre> that Calibre cannot split, so the
+            # EPUB was never built (see _drop_stray_llm_markup).
+            full_markdown = f"{title_html}\n\n{_drop_stray_llm_markup(translated_md)}"
 
             # Step 1: Convert Markdown to HTML (batched, file-to-file, with a
             # real timeout — see _markdown_to_html_file for why the old
@@ -1472,6 +1720,9 @@ def build_output(
                     batch_chars=int(getattr(config, 'pandoc_batch_chars', 200000)),
                     timeout=int(getattr(config, 'pandoc_timeout', 900)),
                 )
+                _wrap_html_document(
+                    html_path,
+                    metadata.get('title') or metadata.get('title_original') or '')
             except Exception as e:
                 # pandoc missing, or every batch failed/timed out: Calibre
                 # understands markdown input natively, so feed it the raw
@@ -1533,11 +1784,19 @@ def build_output(
 
             calibre_timeout = int(getattr(config, 'calibre_timeout', 1800))
             try:
-                _run_command(cmd, timeout=calibre_timeout)
+                try:
+                    _run_command(cmd, timeout=calibre_timeout)
+                except subprocess.CalledProcessError as e:
+                    if output_format != 'epub' or 'SplitError' not in (e.stderr or ''):
+                        raise
+                    # an HTML block that cannot be split (a huge <pre> or table):
+                    # a book with one big file is better than no book
+                    logger.warning("Calibre could not split the HTML into EPUB files "
+                                   "(SplitError); retrying without splitting (--flow-size 0).")
+                    _run_command(cmd + ["--flow-size", "0"], timeout=calibre_timeout)
             except subprocess.CalledProcessError as e:
-                stderr = e.stderr if e.stderr else "Unknown error"
-                stderr = stderr[:500]  # Limit for readability
-                raise ValueError(f"Calibre output conversion failed: {stderr}")
+                raise ValueError(
+                    f"Calibre output conversion failed: {_stderr_excerpt(e.stderr)}")
             except subprocess.TimeoutExpired:
                 raise ValueError(f"Calibre output conversion timed out (>{calibre_timeout}s)")
 
@@ -1931,12 +2190,34 @@ def _atomic_write_text(path: str, content: str) -> None:
     os.replace(tmp_path, path)
 
 
+def _input_identity(path: str) -> Optional[dict]:
+    """Size + sha256 of an input file: the identity a translated-Markdown
+    dump is made from (port c169697, DEF-C4).
+
+    run_pipeline's fast resume path used to trust the dump's mtime alone;
+    replacing the input while keeping its mtime (cp -p, rsync -t, unzip -X)
+    silently produced the translation of the PREVIOUS content. Only a content
+    digest can catch that. Returns None when the file cannot be read, so the
+    caller never treats an unknown input as a match.
+    """
+    try:
+        digest = hashlib.sha256()
+        with open(path, 'rb') as f:
+            for block in iter(lambda: f.read(1024 * 1024), b''):
+                digest.update(block)
+        return {'size': os.path.getsize(path), 'sha256': digest.hexdigest()}
+    except OSError as e:
+        logger.warning(f"Could not fingerprint input file {path}: {e}")
+        return None
+
+
 def _dump_translation(
     translated_dump_path: str,
     meta_dump_path: str,
     translated_md: str,
     metadata: dict,
     stats: 'TranslationStats',
+    input_identity: Optional[dict] = None,
 ) -> None:
     """Persist a finished translation to disk before build_output runs.
 
@@ -1950,6 +2231,9 @@ def _dump_translation(
     _atomic_write_text(translated_dump_path, translated_md)
     payload = {
         'metadata': metadata,
+        # What this translation was made from: the reuse path compares
+        # size+sha256 before skipping steps 1-3 (port c169697, DEF-C4).
+        'input': input_identity,
         'translation_stats': {
             'total_source_len': stats.total_source_len,
             'total_target_len': stats.total_target_len,
@@ -2102,6 +2386,7 @@ def run_pipeline(
     # re-translating the whole book through the LLM again.
     translated_md = None
     metadata = None
+    input_identity = _input_identity(input_path)
     if not fresh and os.path.exists(translated_dump_path) and os.path.exists(meta_dump_path):
         try:
             if os.path.getmtime(translated_dump_path) >= os.path.getmtime(input_path):
@@ -2109,18 +2394,29 @@ def run_pipeline(
                     translated_md = f.read()
                 with open(meta_dump_path, 'r', encoding='utf-8') as f:
                     dump_payload = json.load(f)
-                metadata = dump_payload.get('metadata', {}) or {}
-                dumped_stats = dump_payload.get('translation_stats') or {}
-                if stats_out is not None:
-                    stats_out.total_source_len = dumped_stats.get('total_source_len', 0)
-                    stats_out.total_target_len = dumped_stats.get('total_target_len', 0)
-                    stats_out.total_chunks = dumped_stats.get('total_chunks', 0)
-                    stats_out.failed_chunks = dumped_stats.get('failed_chunks', 0)
-                logger.info(
-                    f"Steps 1-3 skipped: reusing translated Markdown from "
-                    f"{translated_dump_path} (newer than {input_path}). "
-                    f"Pass fresh=True (--fresh) to force a full re-translation."
-                )
+                # DEF-C4: mtime alone does not prove the dump describes this
+                # input — a cp -p/rsync -t replacement keeps it. The dump is
+                # only reusable when the recorded size+sha256 still match.
+                dumped_input = dump_payload.get('input')
+                if not input_identity or dumped_input != input_identity:
+                    logger.info(
+                        f"Translated dump {translated_dump_path} was made from a "
+                        f"different input (size+sha256); translating from scratch.")
+                    translated_md = None
+                    metadata = None
+                else:
+                    metadata = dump_payload.get('metadata', {}) or {}
+                    dumped_stats = dump_payload.get('translation_stats') or {}
+                    if stats_out is not None:
+                        stats_out.total_source_len = dumped_stats.get('total_source_len', 0)
+                        stats_out.total_target_len = dumped_stats.get('total_target_len', 0)
+                        stats_out.total_chunks = dumped_stats.get('total_chunks', 0)
+                        stats_out.failed_chunks = dumped_stats.get('failed_chunks', 0)
+                    logger.info(
+                        f"Steps 1-3 skipped: reusing translated Markdown from "
+                        f"{translated_dump_path} (same input size+sha256). "
+                        f"Pass fresh=True (--fresh) to force a full re-translation."
+                    )
             else:
                 logger.info(
                     f"Translated dump {translated_dump_path} is older than "
@@ -2178,9 +2474,15 @@ def run_pipeline(
                 logger.warning(f"Failed to get MAX_LEN_CHUNK from config, using default 6000: {e}")
                 max_chunk_size = 6000
 
+        # Inline Calibre footnote references first: `^[\[8\]](#calibre_link-26)^`
+        # is one inline construct, and the translation LLM drops it whole —
+        # the footnote link and its number leave the book (#171). Protected
+        # before the block-level stages below because that marker is the one
+        # piece of markup they would otherwise only ever see as prose.
+        protected_md, footnote_refs = _protect_markdown_footnotes(markdown_text)
         # Protect image references so the translation LLM can't drop/mangle
         # them; restored once translation is done (see _protect_markdown_images).
-        protected_md, image_refs = _protect_markdown_images(markdown_text)
+        protected_md, image_refs = _protect_markdown_images(protected_md)
         # Anything still carrying raw HTML after image protection is markup
         # too, and just as unable to survive the LLM unguarded — see
         # _protect_markdown_html.
@@ -2207,6 +2509,7 @@ def run_pipeline(
         # Unprotect in reverse order of protection.
         translated_md = _restore_markdown_html(translated_md, html_refs)
         translated_md = _restore_markdown_images(translated_md, image_refs)
+        translated_md = _restore_markdown_footnotes(translated_md, footnote_refs)
 
         if stats_out is not None:
             stats_out.total_source_len = translate_stats.total_source_len
@@ -2218,7 +2521,7 @@ def run_pipeline(
         # output file — see _dump_translation's docstring.
         try:
             _dump_translation(translated_dump_path, meta_dump_path, translated_md,
-                             metadata, translate_stats)
+                             metadata, translate_stats, input_identity)
         except Exception as e:
             logger.warning(f"Failed to write translated-Markdown dump (non-fatal): {e}")
 

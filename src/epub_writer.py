@@ -266,7 +266,13 @@ class _Converter:
                    for n in nodes)
 
     def _fallback_title(self) -> str:
+        """Numeric title for a page whose section carries no <title>.
+        Logged: a silent '1'/'2' ladder is how a book ships with numeric
+        chapters and nobody notices (RC-2)."""
         self._untitled += 1
+        logger.warning(
+            f"Section without a <title>: page titled '{self._untitled}' "
+            f"(fallback title {self._untitled} of this book)")
         return str(self._untitled)
 
     def _new_page(self, nodes: list, title: str, level: int, section_id: Optional[str]) -> _Page:

@@ -21,6 +21,14 @@
 - ☁️ Online translation services via API
 - 🎓 Professional and non-professional translators alike — for drafting book translations and building dictionaries
 
+## 🧊 Community Edition (lossy)
+
+This branch is the lean community build: translation for reading, nothing more.
+
+**Not included here:** embeddings/reranker/judge/QE scoring, quality gates, quality reports, post-edit DOCX with annotations.
+
+**What you get:** FB2/EPUB/DOCX/PDF output plus the run log — with the same resume, checkpointing and reliability fixes as the main line.
+
 ## 🔄 General Workflow
 
 ### Supported Formats

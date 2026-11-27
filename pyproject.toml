@@ -24,7 +24,12 @@ dependencies = [
     # >=4.9.3 is the first release shipping cp312 wheels; the old ==4.8.0
     # pin forced a source build (and a libxml2/libxslt toolchain) on any
     # Python newer than 3.11.
-    "lxml>=4.9.3",
+    # lxml 6.2.0 breaks BeautifulSoup('xml'): xlink-prefixed attributes
+    # (FB2's l:href) parse as plain, un-namespaced href and the declaration
+    # is dropped on re-serialization, so translated books get schema-invalid
+    # <image href=...> and broken cover lookups (#202). Keep the cap until
+    # bs4/lxml resolve this upstream; tests/test_lxml_xlink_compat.py guards it.
+    "lxml>=4.9.3,<6.2",
     "more-itertools==8.10.0",
     "joblib==1.5.3",
     "EbookLib==0.20",
