@@ -2,6 +2,19 @@
 
 All notable changes to Sunny Narrator.
 
+## v2.9.x community (lossy branch, issue #202)
+
+The community branch carries the main-line reliability fixes without the quality-scoring stack (no embeddings/reranker/judge/QE, quality gates or reports, no post-edit DOCX with annotations):
+- Checkpoint integrity (`9f790dc`, port `c169697`).
+- Classic pipeline: run counters, SIGINT handling, atomic FB2 writes (`ad81bb0`, port `e4c2f50`).
+- XXE hardening for XML input (`05681e1`, port `909d4f3`).
+- Inline footnotes survive translation (`5101692`, port `baf3572`).
+- Scene breaks preserved (`fe0a602`, port `ed21bad`).
+- Markdown headings survive the EPUB pipeline (`750a23e`, port `ecbd330` core).
+- EPUB build survives stray LLM markup, gets a `<title>`, retries a SplitError (`6ba9316`, port `d3b4b07`).
+- A page falling back to a numeric title says so in the log (`c237e45`, port `d3b4b07`).
+- `lxml` pinned `<6.2`: bs4 xml drops xlink-prefixed `l:href`, breaking FB2 covers (`8431d9a`).
+
 ## v2.9
 
 ### Translation
