@@ -117,3 +117,61 @@ def test_mixed_content_annotation_keeps_its_space_in_a_pretty_printed_header():
         MIXED_CONTENT_HEADER.replace('><', '>\n    <'), {'book-title': 'T2'})
     annotation = header[header.index('<annotation>'):header.index('</annotation>')]
     assert 'Hello</emphasis> <emphasis>world' in annotation
+
+
+# --- the two tolerance classes the issue #205 review found -------------------
+
+COMMENT_HEADER = MIXED_CONTENT_HEADER.replace(
+    '<lang>en</lang>', '<!-- dump artifact: </FictionBook> --><lang>en</lang>')
+
+
+def test_open_fragment_keeps_an_embedded_closer_in_a_comment():
+    """The closer is taken from the END only (issue #205 review, Blocker 2).
+
+    The header arrives without </FictionBook> (it lives in the footer), but a
+    comment in its body already spells that tag. lxml serialises comments
+    verbatim, so a global removal would eat the comment's occurrence - content
+    corruption mid-document, not a formatting change. The writer must drop only
+    the closer it appended itself."""
+    assert COMMENT_HEADER.count('</FictionBook>') == 1 and not COMMENT_HEADER.endswith('</FictionBook>')
+    header = fb2.update_header_with_metadata(COMMENT_HEADER, {'book-title': 'T2', 'lang': 'ru'})
+    assert '<!-- dump artifact: </FictionBook> -->' in header
+    assert not header.rstrip().endswith('</FictionBook>')
+
+
+def test_a_header_with_nothing_the_parser_can_root_is_left_alone():
+    """recover=True is not the full tolerance bs4 had: fromstring returns None
+    when no root survives (issue #205 review, Blocker 1). The writers must then
+    pass the header through, the way the bs4 round-trip did."""
+    for garbage in ('garbage<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">'
+                    '<description><title-info><book-title>T</book-title></title-info></description>'):
+        assert fb2.update_header_with_metadata(garbage, {'book-title': 'T2'}) == garbage
+
+
+def test_replace_cover_keeps_an_unrootable_header_but_still_swaps_the_binary():
+    header = ('garbage<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">'
+              '<description><title-info><lang>en</lang></title-info></description>')
+    footer = '</FictionBook>'
+    new_header, new_footer, _body = fb2.replace_cover_image(header, footer, '', 'aGVsbG8=')
+    assert new_header == header
+    assert '<binary' in new_footer          # the cover itself still goes in
+
+
+def test_noop_update_of_a_complete_header_is_byte_identical():
+    """What the CHANGELOG claims as "the header's own layout is the source's"
+    needs a pinned case: an unchanged round-trip must not reformat anything
+    (issue #205 review)."""
+    whole = fb2.update_header_with_metadata(
+        MIXED_CONTENT_HEADER + '</FictionBook>', {})
+    assert whole == '<?xml version="1.0" encoding="utf-8"?>\n' + MIXED_CONTENT_HEADER + '</FictionBook>'
+
+
+def test_update_header_drops_a_doctype():
+    """Documented behaviour change vs bs4 (issue #205 review, nit): the element
+    round-trip does not re-emit <!DOCTYPE ...>. An FB2 DTD is optional, and the
+    pipeline never writes one; the content around it must stay intact."""
+    header = ('<!DOCTYPE FictionBook SYSTEM "fictionbook.dtd">'
+              + MIXED_CONTENT_HEADER + '</FictionBook>')
+    whole = fb2.update_header_with_metadata(header, {})
+    assert 'DOCTYPE' not in whole
+    assert whole.endswith('</FictionBook>')

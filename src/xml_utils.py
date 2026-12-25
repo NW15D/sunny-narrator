@@ -72,7 +72,7 @@ def get_safe_xml_parser():
         # huge_tree=True: same hardening as xmlcheck.py (commit 909d4f3 /
         # DEF-C6) - libxml2's default lookup limits false-positive on very
         # large inline content (multi-MB base64 images, <binary>).
-        huge_tree=False,
+        huge_tree=True,
         recover=True,
     )
 
@@ -182,15 +182,18 @@ def _descendant(parent, name: str):
 
 
 def _header_parser():
-    # Same hardening as get_safe_xml_parser(); recover=True keeps the tolerance
-    # bs4 had. remove_blank_text is explicitly OFF: libxml2's blank-text rule
+    # Same hardening as get_safe_xml_parser(); recover=True softens broken
+    # markup, but it is not the full tolerance bs4 had: fromstring can still
+    # return None (no surviving root), which _parse_header reports and the
+    # writers answer by leaving the header alone. remove_blank_text is
+    # explicitly OFF: libxml2's blank-text rule
     # also drops a whitespace-only text node that is significant in mixed
     # content, so `<emphasis>Hello</emphasis> <emphasis>world</emphasis>`
     # came back as "Helloworld" (issue #205 review, Blocker 1). The glued
     # inserts the writer wants (`<lang>ru</lang><src-lang>en</src-lang>`) are
     # made by putting the new node right after its anchor instead.
     return etree.XMLParser(resolve_entities=False, no_network=True,
-                           dtd_validation=False, huge_tree=False,
+                           dtd_validation=False, huge_tree=True,
                            recover=True, remove_blank_text=False)
 
 
@@ -210,25 +213,41 @@ def _load_header(header: str):
     if not _FB2_ROOT_RE.search(rest):
         # Headers holding only <description> (tests, converted EPUBs).
         return _FRAGMENT_OPEN + rest + _FRAGMENT_CLOSE, False, False
-    had_closer = _FB2_CLOSE in rest
+    # "at the end", not "in the string": a </FictionBook> spelled inside a
+    # comment or an annotation is content, not the header's own closer - and
+    # taking it for one would let the writer emit a second, spurious one (the
+    # footer already carries the real closer) (issue #205 review).
+    had_closer = rest.rstrip().endswith(_FB2_CLOSE)
     return rest if had_closer else rest + _FB2_CLOSE, had_closer, True
 
 
 def _parse_header(header: str, want_xlink: bool = False):
-    """Header -> (root, had_closer, had_root, q).
+    """Header -> (root, had_closer, had_root, q), or None for a header the
+    document parser cannot root at all.
 
     q() qualifies a tag name with the document's default namespace, so the
     elements written back are the ones the XSD expects. want_xlink lifts
     xmlns:l onto the root when the source header had none, so xlink
     attributes serialise as l:href without a local declaration on every node
-    that carries one."""
+    that carries one.
+
+    None is the tolerance case bs4 had and the document API does not: with
+    recover=True, fromstring returns None when nothing survives as a root —
+    garbage before the FictionBook tag, or a FictionBook open tag only inside
+    a comment (which _load_header takes for a root). The callers then return
+    the header unchanged, the way the old bs4 round-trip did (issue #205
+    review, Blocker 1)."""
     document, had_closer, had_root = _load_header(header)
     root = etree.fromstring(document.encode('utf-8'), _header_parser())
+    if root is None:
+        return None
     if want_xlink and 'l' not in root.nsmap:
         first_tag = _FIRST_TAG_RE.search(document)
         opened = (document[:first_tag.end()]
                   + ' xmlns:l="%s"' % _XLINK_NS + document[first_tag.end():])
         root = etree.fromstring(opened.encode('utf-8'), _header_parser())
+        if root is None:
+            return None
     fb2_ns = root.nsmap.get(None)
     q = (lambda name: '{%s}%s' % (fb2_ns, name)) if fb2_ns else (lambda name: name)
     return root, had_closer, had_root, q
@@ -265,11 +284,26 @@ def _insert_before(anchor, node):
 def _dump_header(root, had_closer: bool, had_root: bool = True) -> str:
     """Serialise back into the header contract: the XML declaration first, and
     no </FictionBook> when the header did not carry one (parse_xml keeps the
-    closer in the footer)."""
+    closer in the footer).
+
+    The closer is taken from the END only, never by replace(): a header
+    without its own closer whose text or comment already mentions
+    </FictionBook> (a dump artifact, an escaped example in an annotation)
+    would otherwise lose that occurrence mid-document while the appended one
+    at the end is dropped - and lxml serialises comments verbatim, so such an
+    occurrence is not escaped away (issue #205 review, Blocker 2).
+
+    Note on DOCTYPE: a <!DOCTYPE FictionBook ...> in the source header does
+    not survive this path - tostring(root) on the element does not re-emit it.
+    The bs4 round-trip kept it; the pipeline never wrote one, an FB2 DTD is
+    optional, and dropping an external subset reference is the safer default.
+    Pinned by test_update_header_drops_a_doctype."""
     if had_root:
         body = etree.tostring(root, encoding='unicode')
         if not had_closer:
-            body = body.replace(_FB2_CLOSE, '')
+            stripped = body.rstrip()
+            if stripped.endswith(_FB2_CLOSE):
+                body = stripped[:-len(_FB2_CLOSE)] + body[len(stripped):]
     else:
         body = ''.join(etree.tostring(child, encoding='unicode') for child in root)
     return _DEFAULT_DECL + '\n' + body
@@ -286,7 +320,10 @@ def update_header_with_metadata(header: str, metadata: Dict[str, Any]) -> str:
     Returns:
         Updated header string
     """
-    root, had_closer, had_root, q = _parse_header(header)
+    parsed = _parse_header(header)
+    if parsed is None:
+        return header          # unparseable header: the bs4 writer left it alone
+    root, had_closer, had_root, q = parsed
     title_info = _descendant(root, 'title-info')
 
     if title_info is None:
@@ -429,10 +466,13 @@ def replace_cover_image(header: str, footer: str, body: str, new_content: str) -
         image_id = "cover.png"
         image_href = f"#{image_id}"
         
-        # Add coverpage to header if not exists
-        root, had_closer, had_root, q = _parse_header(header, want_xlink=True)
-        title_info = _descendant(root, 'title-info')
+        # Add coverpage to header if not exists. An unparseable header is
+        # passed through as the bs4 writer passed it (issue #205 review); the
+        # footer/body work below still runs, the cover binary is what matters.
+        parsed = _parse_header(header, want_xlink=True)
+        title_info = None if parsed is None else _descendant(parsed[0], 'title-info')
         if title_info is not None:
+            root, had_closer, had_root, q = parsed
             # Use the "l:" prefix consistently with the rest of the codebase
             # (epub_writer.py, txt_handler.py, fb2_repair.py) so downstream
             # readers (e.g. the EPUB writer's coverpage lookup) find it.
