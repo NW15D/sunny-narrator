@@ -9,10 +9,26 @@ import base64
 import binascii
 import re
 from bs4 import BeautifulSoup
+from lxml import etree
 from typing import Dict, Any, Optional, Tuple
 
 IMAGE_EXTENSIONS = {'image/jpeg': '.jpg', 'image/png': '.png', 'image/gif': '.gif',
                     'image/webp': '.webp', 'image/svg+xml': '.svg'}
+
+_FB2_NS = 'http://www.gribuser.ru/xml/fictionbook/2.0'
+_XLINK_NS = 'http://www.w3.org/1999/xlink'
+_FB2_CLOSE = '</FictionBook>'
+_XML_DECL_RE = re.compile(r'^\s*<\?xml[^>]*\?>', re.S)
+# What every header starts with on the way out: bs4's XML builder wrote this
+# line itself, and it must not echo the source file's encoding attribute (the
+# pipeline writes UTF-8 whatever the source was).
+_DEFAULT_DECL = '<?xml version="1.0" encoding="utf-8"?>'
+_FB2_ROOT_RE = re.compile(r'<FictionBook\b[^>]*>')
+# Neutral wrapper for a header that is only a <description> (no FB2 root, no
+# namespaces): a namespace-less parent leaves the children's spelling alone.
+_FIRST_TAG_RE = re.compile(r'<[A-Za-z_][\w.:-]*')
+_FRAGMENT_OPEN = '<fb2header>'
+_FRAGMENT_CLOSE = '</fb2header>'
 
 
 def sniff_image_type(data: bytes, declared: str = '') -> Optional[str]:
@@ -53,6 +69,9 @@ def get_safe_xml_parser():
         resolve_entities=False,
         no_network=True,
         dtd_validation=False,
+        # huge_tree=True: same hardening as xmlcheck.py (commit 909d4f3 /
+        # DEF-C6) - libxml2's default lookup limits false-positive on very
+        # large inline content (multi-MB base64 images, <binary>).
         huge_tree=False,
         recover=True,
     )
@@ -146,6 +165,85 @@ def extract_metadata(header: str) -> Dict[str, Any]:
     return metadata
 
 
+def _local(tag) -> str:
+    """Tag local name: the FB2 helpers below stay namespace-agnostic, the way
+    the bs4 calls they replaced were (bs4 dropped namespaces on read)."""
+    return tag.split('}')[-1] if isinstance(tag, str) else ''
+
+
+def _child(parent, name: str):
+    """Direct child by local name (bs4's find(name, recursive=False))."""
+    return next((el for el in parent if _local(el.tag) == name), None)
+
+
+def _descendant(parent, name: str):
+    """Any descendant by local name (bs4's find(name))."""
+    return next((el for el in parent.iter() if _local(el.tag) == name), None)
+
+
+def _header_parser():
+    # Same hardening as get_safe_xml_parser(); recover=True keeps the tolerance
+    # bs4 had. remove_blank_text drops the pretty-print whitespace of the
+    # source so inserted nodes end up right next to their neighbours
+    # (`<lang>ru</lang><src-lang>en</src-lang>`), not behind a stray newline.
+    return etree.XMLParser(resolve_entities=False, no_network=True,
+                           dtd_validation=False, huge_tree=True,
+                           recover=True, remove_blank_text=True)
+
+
+def _load_header(header: str):
+    """Header -> (complete document, had_closer, had_root).
+
+    parse_xml() hands over a *fragment*: the <FictionBook> open tag with its
+    namespace declarations, and no closer (it lives in the footer). lxml 6.2
+    stopped filling nsmap for the parser-target API, so bs4 lost
+    xmlns/xmlns:l on such a fragment and the writer emitted a
+    namespace-less <FictionBook> (issue #205). Completing the document first
+    lets it be parsed as a tree, where Element.nsmap and tostring() behave the
+    same on 4.9 ... 6.2.
+    """
+    match = _XML_DECL_RE.match(header)
+    rest = header[match.end():] if match else header
+    if not _FB2_ROOT_RE.search(rest):
+        # Headers holding only <description> (tests, converted EPUBs).
+        return _FRAGMENT_OPEN + rest + _FRAGMENT_CLOSE, False, False
+    had_closer = _FB2_CLOSE in rest
+    return rest if had_closer else rest + _FB2_CLOSE, had_closer, True
+
+
+def _parse_header(header: str, want_xlink: bool = False):
+    """Header -> (root, had_closer, had_root, q).
+
+    q() qualifies a tag name with the document's default namespace, so the
+    elements written back are the ones the XSD expects. want_xlink lifts
+    xmlns:l onto the root when the source header had none, so xlink
+    attributes serialise as l:href without a local declaration on every node
+    that carries one."""
+    document, had_closer, had_root = _load_header(header)
+    root = etree.fromstring(document.encode('utf-8'), _header_parser())
+    if want_xlink and 'l' not in root.nsmap:
+        first_tag = _FIRST_TAG_RE.search(document)
+        opened = (document[:first_tag.end()]
+                  + ' xmlns:l="%s"' % _XLINK_NS + document[first_tag.end():])
+        root = etree.fromstring(opened.encode('utf-8'), _header_parser())
+    fb2_ns = root.nsmap.get(None)
+    q = (lambda name: '{%s}%s' % (fb2_ns, name)) if fb2_ns else (lambda name: name)
+    return root, had_closer, had_root, q
+
+
+def _dump_header(root, had_closer: bool, had_root: bool = True) -> str:
+    """Serialise back into the header contract: the XML declaration first, and
+    no </FictionBook> when the header did not carry one (parse_xml keeps the
+    closer in the footer)."""
+    if had_root:
+        body = etree.tostring(root, encoding='unicode')
+        if not had_closer:
+            body = body.replace(_FB2_CLOSE, '')
+    else:
+        body = ''.join(etree.tostring(child, encoding='unicode') for child in root)
+    return _DEFAULT_DECL + '\n' + body
+
+
 def update_header_with_metadata(header: str, metadata: Dict[str, Any]) -> str:
     """
     Updates FB2 header with translated metadata.
@@ -157,81 +255,75 @@ def update_header_with_metadata(header: str, metadata: Dict[str, Any]) -> str:
     Returns:
         Updated header string
     """
-    soup = BeautifulSoup(header, 'xml')
-    title_info = soup.find('title-info')
-    
-    if not title_info:
+    root, had_closer, had_root, q = _parse_header(header)
+    title_info = _descendant(root, 'title-info')
+
+    if title_info is None:
         return header
-    
+
     # Update title
     if 'book-title' in metadata:
-        title_tag = title_info.find('book-title')
-        if title_tag:
-            title_tag.string = metadata['book-title']
-    
+        title_tag = _descendant(title_info, 'book-title')
+        if title_tag is not None:
+            title_tag.text = metadata['book-title']
+
     # Update authors. They must stay in front of <book-title> (FB2 schema
     # order), so the new ones go where the old ones were.
     if metadata.get('author'):
-        existing = title_info.find_all('author', recursive=False)
+        existing = [el for el in title_info if _local(el.tag) == 'author']
         new_authors = []
         for author_data in metadata['author']:
-            author_tag = soup.new_tag('author')
+            author_tag = etree.Element(q('author'))
             for field in _AUTHOR_FIELD_ORDER:
                 if author_data.get(field):
-                    field_tag = soup.new_tag(field)
-                    field_tag.string = author_data[field]
-                    author_tag.append(field_tag)
+                    field_tag = etree.SubElement(author_tag, q(field))
+                    field_tag.text = author_data[field]
             new_authors.append(author_tag)
-        anchor = existing[0] if existing else title_info.find('book-title', recursive=False)
+        anchor = existing[0] if existing else _child(title_info, 'book-title')
         for author_tag in new_authors:
             if anchor is not None:
-                anchor.insert_before(author_tag)
+                anchor.addprevious(author_tag)
             else:
                 title_info.append(author_tag)
         for author_tag in existing:
-            author_tag.decompose()
+            title_info.remove(author_tag)
 
     # Update language: the book is now in the target language; keep the
     # original one as <src-lang>.
     if metadata.get('lang'):
         lang = metadata['lang']
         lang = str(lang[0] if isinstance(lang, list) and lang else lang).strip()
-        lang_tag = title_info.find('lang', recursive=False)
+        lang_tag = _child(title_info, 'lang')
         if lang and lang_tag is not None:
-            old_lang = lang_tag.get_text().strip()
-            if old_lang and old_lang != lang and title_info.find('src-lang', recursive=False) is None:
-                src_tag = soup.new_tag('src-lang')
-                src_tag.string = old_lang
-                lang_tag.insert_after(src_tag)
-            lang_tag.string = lang
+            old_lang = (lang_tag.text or '').strip()
+            if old_lang and old_lang != lang and _child(title_info, 'src-lang') is None:
+                src_tag = etree.Element(q('src-lang'))
+                src_tag.text = old_lang
+                lang_tag.addnext(src_tag)
+            lang_tag.text = lang
         elif lang:
-            lang_tag = soup.new_tag('lang')
-            lang_tag.string = lang
-            anchor = next((title_info.find(n, recursive=False)
-                           for n in ('src-lang', 'translator', 'sequence')
-                           if title_info.find(n, recursive=False) is not None), None)
+            lang_tag = etree.Element(q('lang'))
+            lang_tag.text = lang
+            anchor = next((_child(title_info, name)
+                           for name in ('src-lang', 'translator', 'sequence')
+                           if _child(title_info, name) is not None), None)
             if anchor is not None:
-                anchor.insert_before(lang_tag)
+                anchor.addprevious(lang_tag)
             else:
                 title_info.append(lang_tag)
 
     # Update annotation
     if 'annotation' in metadata:
-        annotation_tag = title_info.find('annotation')
-        if annotation_tag:
-            annotation_tag.clear()
+        annotation_tag = _descendant(title_info, 'annotation')
+        if annotation_tag is not None:
+            for child in list(annotation_tag):
+                annotation_tag.remove(child)
+            annotation_tag.text = None
             for para in metadata['annotation']:
-                p_tag = soup.new_tag('p')
-                p_tag.string = para
-                annotation_tag.append(p_tag)
-    
-    # Return serialized result, but strip </FictionBook> if BS4 added it 
-    # to close an open tag in the header fragment.
-    result = str(soup)
-    if '</FictionBook>' in result and '</FictionBook>' not in header:
-        result = result.replace('</FictionBook>', '')
-        
-    return result
+                p_tag = etree.SubElement(annotation_tag, q('p'))
+                p_tag.text = para
+
+    return _dump_header(root, had_closer, had_root)
 
 
 def get_cover_image(header: str, footer: str) -> Tuple[str, str]:
@@ -302,27 +394,22 @@ def replace_cover_image(header: str, footer: str, body: str, new_content: str) -
         image_href = f"#{image_id}"
         
         # Add coverpage to header if not exists
-        soup = BeautifulSoup(header, 'xml')
-        title_info = soup.find('title-info')
-        if title_info:
-            cover_tag = soup.new_tag('coverpage')
-            image_tag = soup.new_tag('image')
+        root, had_closer, had_root, q = _parse_header(header, want_xlink=True)
+        title_info = _descendant(root, 'title-info')
+        if title_info is not None:
             # Use the "l:" prefix consistently with the rest of the codebase
             # (epub_writer.py, txt_handler.py, fb2_repair.py) so downstream
             # readers (e.g. the EPUB writer's coverpage lookup) find it.
-            image_tag['l:href'] = image_href
-            cover_tag.append(image_tag)
+            cover_tag = etree.Element(q('coverpage'))
+            image_tag = etree.SubElement(cover_tag, q('image'))
+            image_tag.set('{%s}href' % _XLINK_NS, image_href)
             # <coverpage> precedes <lang> in the FB2 schema order
-            lang_tag = title_info.find('lang', recursive=False)
+            lang_tag = _child(title_info, 'lang')
             if lang_tag is not None:
-                lang_tag.insert_before(cover_tag)
+                lang_tag.addprevious(cover_tag)
             else:
                 title_info.append(cover_tag)
-        # Return serialized result, but strip </FictionBook> if BS4 added it
-        result = str(soup)
-        if '</FictionBook>' in result and '</FictionBook>' not in header:
-            result = result.replace('</FictionBook>', '')
-        header = result
+            header = _dump_header(root, had_closer, had_root)
     
     # Extract image ID
     image_id = image_href.lstrip('#')
