@@ -95,3 +95,39 @@ def test_hy_mt3_branch_native_glossary_and_full_language_names():
     assert u._hy_mt3_lang("ru") == "Russian"
     assert u._hy_mt3_lang("french") == "French"
     assert u._hy_mt3_lang("zh") == "Chinese (Simplified)"
+
+
+def test_hy_mt3_synopsis_prompt_is_native(monkeypatch):
+    """#204 follow-up: the SYNOPSIS stage runs on the translate slot too, so a
+    Hy-MT model gets the same native contract there: the glossary as
+    `X translates to Y` lines and the language by its full name. Other models
+    keep the `source = target` dialect untouched."""
+    import src.utils as u
+    seen = []
+
+    def fake_complete(**kw):
+        seen.append(kw['user_prompt'])
+        return "Синопсис.", 1
+
+    monkeypatch.setattr(u.llm_service, 'complete', fake_complete)
+    pipeline = u.TranslationPipeline()
+    ctx = u.TranslationContext(source_text="Jain walked", source_lang="en",
+                               target_lang="ru", country="Россия",
+                               vocab_entries=[{"source": "Jain", "target": "Джайны"}])
+    long_translation = "Джайны прошли. " * 30  # over the MIN_SYNOPSIS_LENGTH floor
+
+    for model in ("hy-mt3-30b-a3b", "Hunyuan"):
+        monkeypatch.setattr(u.config, 'model_translate', model)
+        seen.clear()
+        pipeline.generate_synopsis(ctx, long_translation)
+        prompt = seen[0]
+        assert "Jain translates to Джайны" in prompt, model
+        assert "Jain = Джайны" not in prompt, model
+        assert "in Russian:" in prompt, model
+
+    # a generalist model keeps the generic synopsis glossary and language code
+    monkeypatch.setattr(u.config, 'model_translate', "Gemma4-26B")
+    seen.clear()
+    pipeline.generate_synopsis(ctx, long_translation)
+    assert "Jain = Джайны" in seen[0] and "translates to Джайны" not in seen[0]
+    assert "in ru:" in seen[0]
