@@ -9,7 +9,7 @@
 [![Last commit](https://img.shields.io/github/last-commit/NW15D/sunny-narrator)](https://github.com/NW15D/sunny-narrator/commits/main)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**Version:** 2.9  
+**Version:** 2.13.0-lossy  
 **Glossary-Driven AI Book Translator** for FB2/TXT/EPUB/DOCX/PDF — an LLM-powered fiction book translator with dual-LLM translation and 5-stage quality control.
 
 🖥️ **Console app (CLI)** — no graphical interface; basic command-line experience is recommended.
@@ -25,7 +25,7 @@
 
 This branch is the lean community build: translation for reading, nothing more.
 
-**Not included here:** embeddings/reranker/judge/QE scoring, quality gates, quality reports, post-edit DOCX with annotations.
+**The community branch takes bug fixes and prompt fixes only** — no new production features: embeddings/reranker/judge/QE scoring, quality gates, quality reports and post-edit DOCX with annotations are not included here.
 
 **What you get:** FB2/EPUB/DOCX/PDF output plus the run log — with the same resume, checkpointing and reliability fixes as the main line.
 
