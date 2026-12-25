@@ -76,6 +76,13 @@ def looks_like_proper_name(source: str) -> bool:
     )
 
 
+def _entry_key(source: str) -> str:
+    """The key of an entry in the in-memory vocabulary ("Jain node" ->
+    "jain_node"): every reader and writer of self.vocab derives it the same
+    way, so the four copies of the expression live here."""
+    return source.replace(' ', '_').lower()
+
+
 class CandidateMatcher:
     """
     Decides what a dictionary candidate reported by the synopsis stage is
@@ -247,16 +254,24 @@ def apply_dictionary_candidates(dict_file: str, candidates: List[Dict[str, str]]
     while lines and not lines[-1].strip():
         lines.pop()
     content = '\n'.join(lines + appended) + '\n'
-    tmp_fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(dict_file) or '.', suffix='.tmp')
+    _write_atomic(dict_file, content)
+    return updated, len(appended)
+
+
+def _write_atomic(path: str, content: str) -> None:
+    """Write content to a temp file beside `path` and rename it into place;
+    the temp file is removed when the write or the rename fails. The one
+    implementation of the write both .dic writers use (the .dic is never
+    left half-written)."""
+    tmp_fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(path) or '.', suffix='.tmp')
     try:
         with os.fdopen(tmp_fd, 'w', encoding='utf-8') as f:
             f.write(content)
-        restore_file_mode(tmp_path, dict_file)
-        os.replace(tmp_path, dict_file)
+        restore_file_mode(tmp_path, path)
+        os.replace(tmp_path, path)
     except Exception:
         os.unlink(tmp_path)
         raise
-    return updated, len(appended)
 
 
 def restore_file_mode(tmp_path: str, target: str) -> None:
@@ -290,13 +305,10 @@ def parse_candidate_json(text: str) -> list:
         json_array_match = re.search(r'\[\s*\{.*?\}\s*\]', text, re.DOTALL)
         if json_array_match:
             terms = json.loads(json_array_match.group(0))
-            if not isinstance(terms, list):
-                terms = []
         else:
             json_obj_match = re.search(r'\{\s*"terms"\s*:\s*\[.*?\]\s*\}', text, re.DOTALL)
             if json_obj_match:
-                obj = json.loads(json_obj_match.group(0))
-                terms = obj.get('terms', []) if isinstance(obj, dict) else []
+                terms = json.loads(json_obj_match.group(0)).get('terms', [])
     except (json.JSONDecodeError, ValueError) as e:
         logger.debug(f"JSON parsing failed: {e}")
     return terms
@@ -418,16 +430,7 @@ class VocabularyManager:
 
     def _atomic_write(self, content: str):
         """Write content to dict_file atomically (write to temp, then rename)."""
-        dir_path = os.path.dirname(self.dict_file)
-        tmp_fd, tmp_path = tempfile.mkstemp(dir=dir_path, suffix='.tmp')
-        try:
-            with os.fdopen(tmp_fd, 'w', encoding='utf-8') as f:
-                f.write(content)
-            restore_file_mode(tmp_path, self.dict_file)
-            os.replace(tmp_path, self.dict_file)
-        except Exception:
-            os.unlink(tmp_path)
-            raise
+        _write_atomic(self.dict_file, content)
 
     def build_dictionary(self, source_text: Optional[str] = None,
                          min_count_ner: int = 5, min_count_word: int = 10,
@@ -466,8 +469,6 @@ class VocabularyManager:
         
         if use_ner is None:
             use_ner = config.ner_opt
-        if use_ner and not ner_module:
-            raise RuntimeError("NER module (spaCy) is not available, cannot build the dictionary")
 
         # Run NER to extract entities
         if use_ner:
@@ -684,7 +685,7 @@ class VocabularyManager:
             new_lines.append(f"{source} = {buf.getvalue().rstrip()}\n")
             
             # Add to memory
-            key = source.replace(' ', '_').lower()
+            key = _entry_key(source)
             self.vocab[key] = VocabEntry(
                 source=source,
                 target=target,
@@ -751,19 +752,12 @@ class VocabularyManager:
                         continue
                     
                     # Parse comma-separated values: target, category, gender, notes
-                    csv_reader = csv.reader([rest])
-                    try:
-                        row = next(csv_reader)
-                    except StopIteration:
-                        logger.warning(f"Line {line_num}: Empty fields after '=', skipping")
-                        continue
+                    row = next(csv.reader([rest]))
                     
-                    # Ensure we have at least source and target
-                    if len(row) < 1:
-                        logger.warning(f"Line {line_num}: Insufficient fields (need at least target)")
-                        continue
+                    # csv.reader always yields one field for the non-empty part
+                    # after '=', so row[0] is the target of every parsed line
                     
-                    target = row[0].strip() if len(row) > 0 else ""
+                    target = row[0].strip()
                     category = row[1].strip() if len(row) > 1 else ""
                     gender = row[2].strip() if len(row) > 2 else ""
                     notes = row[3].strip() if len(row) > 3 else ""
@@ -785,7 +779,7 @@ class VocabularyManager:
                                        f"'{seen_words[words]}', skipping")
                         continue
                     seen_words[words] = source
-                    key = source.replace(' ', '_').lower()
+                    key = _entry_key(source)
                     vocab[key] = VocabEntry(
                         source=source,
                         target=target,
@@ -895,7 +889,7 @@ class VocabularyManager:
                     self._matcher.add(entry.source, entry.target, key)
 
             def add(cand):
-                key = cand['source'].replace(' ', '_').lower()
+                key = _entry_key(cand['source'])
                 self.vocab[key] = VocabEntry(source=cand['source'], target=cand['target'],
                                              category=cand.get('category', 'PERSON'),
                                              gender=cand.get('gender', ''))
