@@ -330,7 +330,7 @@ class Config:
             with open(prompts_path, 'r', encoding='utf-8') as f:
                 return json.load(f)
         except Exception as e:
-            if hasattr(self, 'debug') and self.debug:
+            if self.debug:
                 print(f"Error loading prompts: {e}")
             return {}
 
