@@ -76,11 +76,19 @@ _LOCALE_NORMS = {
 
 class Config:
     def __init__(self, env_path: str = None):
-        if env_path:
-            load_dotenv(env_path)
-        else:
-            config_dir = Path(__file__).resolve().parent.parent
-            load_dotenv(config_dir / ".env")
+        # SUNNY_NO_PROJECT_ENV keeps the test suite off the machine's live .env:
+        # on the machine that translates the project .env is the production
+        # config (PARALLEL_STAGES=2, DEBUG=1, ...), and pytest must see the code
+        # defaults, not that. Checked in the real environment before the file is
+        # read, so the file cannot disable its own reading; any non-empty value
+        # ('0' included) skips. tests/conftest.py sets it before src.config is
+        # first imported; tests/test_dotenv_isolation.py pins both directions.
+        if not os.environ.get('SUNNY_NO_PROJECT_ENV'):
+            if env_path:
+                load_dotenv(env_path)
+            else:
+                config_dir = Path(__file__).resolve().parent.parent
+                load_dotenv(config_dir / ".env")
 
         # Translation API (translate model)
         self.api_key_translate = os.getenv('API_KEY_TRANSLATE', os.getenv('API_KEY', ''))
