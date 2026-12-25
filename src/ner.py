@@ -286,18 +286,7 @@ def make_vocab(text, stop_words=None, min_count_ner=5, min_count_word=10, min_wo
             try:
                 doc = nlp(chunk, disable=["ner", "parser", "lemmatizer", "attribute_ruler"])
 
-                # Regular words
-                word_counts.update(
-                    token.text.lower() for token in doc if token.is_alpha and not lexicon.is_stop_word(token.text, stop_words)
-                )
-
-                # Keywords by frequency: not stop words, alphabetic
-                keywords_freq = [token.text.lower() for token in doc if not token.is_stop and token.is_alpha]
-                word_counts.update(keywords_freq)
-
-                # Keywords by semantic weight: not stop words, has vector representation
-                keywords_semantic = [token.text.lower() for token in doc if not token.is_stop and token.vector_norm > 0]
-                word_counts.update(keywords_semantic)
+                word_counts.update(_word_bucket_texts(doc, stop_words))
 
                 del doc
                 gc.collect()
@@ -353,6 +342,18 @@ def make_vocab(text, stop_words=None, min_count_ner=5, min_count_word=10, min_wo
     if config.debug:
         print("Finished processing.")
     return '\n'.join(result_list) + '\n'
+
+
+def _word_bucket_texts(doc, stop_words) -> list:
+    """The word forms of a doc the dictionary counts: regular words (not stop
+    words, alphabetic), keywords by frequency, and keywords by semantic
+    weight (the model has a word vector). Both word counters add them in this
+    order, so the tallies stay the same."""
+    regular = [token.text.lower() for token in doc
+               if token.is_alpha and not lexicon.is_stop_word(token.text, stop_words)]
+    frequent = [token.text.lower() for token in doc if not token.is_stop and token.is_alpha]
+    semantic = [token.text.lower() for token in doc if not token.is_stop and token.vector_norm > 0]
+    return regular + frequent + semantic
 
 
 def create_dictionary_from_text(text, stop_words=None, min_count_ner=5, min_count_word=10, min_word_length=5,
@@ -677,6 +678,26 @@ def _parse_vocabulary_response(vocab_translated: str, original_terms: str = "") 
     translations = {}
     categories_from_llm = {}
 
+    def collect_terms(terms):
+        """{source_lower: target} (+ llm category) of a list of parsed terms;
+        the same list shape comes from a bare JSON array and from an object
+        with "terms", so strategies 1 and 2 share this walk."""
+        for term in terms:
+            if isinstance(term, dict):
+                source = term.get('source', '').strip()
+                target = term.get('target', '').strip()
+                category = term.get('category', '').strip()
+                if source and target:
+                    translations[source.lower()] = target
+                    if category:
+                        categories_from_llm[source.lower()] = category
+
+    def packed_result():
+        """Translations paired with the category (the LLM's, else the one of
+        original_terms, else none): the return value of strategies 1-3."""
+        return {k: (v, categories_from_llm.get(k, original_categories.get(k, '')))
+                for k, v in translations.items()}
+
     # Strategy 1: Full JSON object/array parsing
     try:
         data = json.loads(vocab_translated.strip())
@@ -687,17 +708,9 @@ def _parse_vocabulary_response(vocab_translated: str, original_terms: str = "") 
         else:
             raise ValueError("Invalid JSON structure")
 
-        for term in terms:
-            if isinstance(term, dict):
-                source = term.get('source', '').strip()
-                target = term.get('target', '').strip()
-                category = term.get('category', '').strip()
-                if source and target:
-                    translations[source.lower()] = target
-                    if category:
-                        categories_from_llm[source.lower()] = category
+        collect_terms(terms)
         print(f"Parsed {len(translations)} terms from JSON")
-        return {k: (v, categories_from_llm.get(k, original_categories.get(k, ''))) for k, v in translations.items()}
+        return packed_result()
     except (json.JSONDecodeError, ValueError, AttributeError):
         logger.debug("Strategy 1 JSON parse failed, trying array extraction", exc_info=True)
 
@@ -705,18 +718,9 @@ def _parse_vocabulary_response(vocab_translated: str, original_terms: str = "") 
     array_match = re.search(r'\[.*\]', vocab_translated.strip(), re.DOTALL)
     if array_match:
         try:
-            terms = json.loads(array_match.group(0))
-            for term in terms:
-                if isinstance(term, dict):
-                    source = term.get('source', '').strip()
-                    target = term.get('target', '').strip()
-                    category = term.get('category', '').strip()
-                    if source and target:
-                        translations[source.lower()] = target
-                        if category:
-                            categories_from_llm[source.lower()] = category
+            collect_terms(json.loads(array_match.group(0)))
             print(f"Parsed {len(translations)} terms from extracted JSON array")
-            return {k: (v, categories_from_llm.get(k, original_categories.get(k, ''))) for k, v in translations.items()}
+            return packed_result()
         except (json.JSONDecodeError, ValueError, AttributeError):
             logger.debug("Strategy 2 JSON array parse failed, trying regex extraction", exc_info=True)
 
@@ -726,7 +730,9 @@ def _parse_vocabulary_response(vocab_translated: str, original_terms: str = "") 
     for match in matches:
         source = match[0].strip()
         target = match[1].strip()
-        category = match[2].strip() if len(match) > 2 else ''
+        # the three groups of term_pattern are always present in each tuple
+        # (an absent optional group is an empty string), never a 2-tuple
+        category = match[2].strip()
         if source and target:
             translations[source.lower()] = target
             if category:
@@ -734,7 +740,7 @@ def _parse_vocabulary_response(vocab_translated: str, original_terms: str = "") 
 
     if translations:
         print(f"Parsed {len(translations)} terms from individual JSON objects")
-        return {k: (v, categories_from_llm.get(k, original_categories.get(k, ''))) for k, v in translations.items()}
+        return packed_result()
 
     # Strategy 4: Fallback to line-based parsing (for CSV-like responses)
     for line in vocab_translated.strip().split('\n'):
@@ -879,19 +885,7 @@ def create_series_vocab(
                     continue
 
                 # Collect words (case-insensitive)
-                for token in doc:
-                    if token.is_alpha and not lexicon.is_stop_word(token.text, stop_words):
-                        word_key = token.text.lower()
-                        all_words[word_key] += 1
-
-                # Keywords by frequency: not stop words, alphabetic
-                keywords_freq = [token.text.lower() for token in doc if not token.is_stop and token.is_alpha]
-                for kw in keywords_freq:
-                    all_words[kw] += 1
-
-                # Keywords by semantic weight: not stop words, has vector representation
-                keywords_semantic = [token.text.lower() for token in doc if not token.is_stop and token.vector_norm > 0]
-                for kw in keywords_semantic:
+                for kw in _word_bucket_texts(doc, stop_words):
                     all_words[kw] += 1
 
                 del doc
@@ -1008,10 +1002,6 @@ def create_series_vocab(
     for word, count in filtered_words:
         # Words without category - no brackets
         terms_for_translation.append(word)
-
-    if not terms_for_translation:
-        print("No terms to translate")
-        return output_file
 
     print(f"Terms for translation: {len(terms_for_translation)}")
     terms_text = '\n'.join(terms_for_translation)
