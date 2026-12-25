@@ -144,7 +144,10 @@ def test_a_header_with_nothing_the_parser_can_root_is_left_alone():
     when no root survives (issue #205 review, Blocker 1). The writers must then
     pass the header through, the way the bs4 round-trip did."""
     for garbage in ('garbage<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">'
-                    '<description><title-info><book-title>T</book-title></title-info></description>'):
+                    '<description><title-info><book-title>T</book-title></title-info></description>',
+                    # a second rootless shape: the FictionBook tag only inside a comment
+                    '<!-- <FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"> --'
+                    '><description><p>x</p></description>'):
         assert fb2.update_header_with_metadata(garbage, {'book-title': 'T2'}) == garbage
 
 
