@@ -471,7 +471,7 @@ def replace_cover_image(header: str, footer: str, body: str, new_content: str) -
         # footer/body work below still runs, the cover binary is what matters.
         parsed = _parse_header(header, want_xlink=True)
         title_info = None if parsed is None else _descendant(parsed[0], 'title-info')
-        if title_info is not None:
+        if parsed is not None and title_info is not None:
             root, had_closer, had_root, q = parsed
             # Use the "l:" prefix consistently with the rest of the codebase
             # (epub_writer.py, txt_handler.py, fb2_repair.py) so downstream

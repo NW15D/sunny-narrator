@@ -25,7 +25,7 @@ import tempfile
 import logging
 import fcntl
 import threading
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -104,9 +104,11 @@ class CandidateMatcher:
 
     def __init__(self, source_lang: str):
         self.source_lang = source_lang
-        self._by_words: Dict[str, object] = {}
-        self._by_target: Dict[str, object] = {}
-        self._by_source: Dict[str, object] = {}
+        # refs are opaque handles: a `dict_clean` row (a dict) or a
+        # VocabularyManager entry — the caller keeps the shape (#232).
+        self._by_words: Dict[str, Any] = {}
+        self._by_target: Dict[str, Any] = {}
+        self._by_source: Dict[str, Any] = {}
 
     def add(self, source: str, target: str, ref) -> None:
         key = lexicon.word_key(source)

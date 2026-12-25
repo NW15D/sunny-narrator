@@ -15,7 +15,7 @@ import html
 import logging
 import re
 import uuid
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, cast
 
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 from ebooklib import epub
@@ -373,6 +373,10 @@ class _Converter:
             if getattr(tag, 'decomposed', False):
                 continue
             name = tag.name
+            # find_all(True) returns tags only; bs4's stubs type it as
+            # PageElement (Tag | NavigableString), so narrow it for the
+            # attribute reads/writes below (#232).
+            tag = cast(Tag, tag)
             classes = [tag['class']] if tag.get('class') else []
 
             if name == 'title':
@@ -380,6 +384,7 @@ class _Converter:
                 if lvl is not None:
                     tag.name = f'h{min(lvl, 6)}'
                     for i, p in enumerate(tag.find_all('p', recursive=False)):
+                        p = cast(Tag, p)  # same stub widening as above (#232)
                         if i:
                             p.insert_before(soup.new_tag('br'))
                         p.name = 'span'
