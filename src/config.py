@@ -28,10 +28,13 @@ LANG_CODE_MAP = {
     'spanish': 'es', 'italian': 'it', 'chinese': 'zh', 'japanese': 'ja',
     'dutch': 'nl', 'portuguese': 'pt', 'polish': 'pl', 'ukrainian': 'uk',
     'catalan': 'ca', 'danish': 'da', 'finnish': 'fi', 'swedish': 'sv',
-    'norwegian': 'nb', 'korean': 'ko', 'romanian': 'ro', 'greek': 'el',
+    'korean': 'ko', 'romanian': 'ro', 'greek': 'el',
     'lithuanian': 'lt', 'macedonian': 'mk', 'croatian': 'hr', 'slovenian': 'sl',
     'arabic': 'ar', 'hungarian': 'hu', 'turkish': 'tr', 'indonesian': 'id',
-    'hebrew': 'he', 'czech': 'cs', 'no': 'nb',
+    'hebrew': 'he', 'czech': 'cs',
+    # #224: only languages with >= 10M speakers (total, L2 included) are
+    # registry targets; Norwegian (nb/no, ~5M) left the registry.
+    'vietnamese': 'vi', 'thai': 'th', 'hindi': 'hi', 'malay': 'ms',
 }
 
 
@@ -40,12 +43,15 @@ LANG_CODE_MAP = {
 # translation "for readers in Russia". Languages spoken in many countries
 # get a neutral "<Language>-speaking countries" (default_country).
 _DEFAULT_COUNTRY = {
-    'ru': 'Россия', 'tr': 'Türkiye', 'de': 'Deutschland', 'fr': 'France', 'es': 'España',
-    'it': 'Italia', 'pt': 'Portugal', 'pl': 'Polska', 'uk': 'Україна', 'nl': 'Nederland',
+    'ru': 'Россия', 'tr': 'Türkiye', 'de': 'Deutschland', 'fr': 'France',
+    # #224: the default is the norm of the majority of speakers - Spanish
+    # defaults to México, not España (pt already Brasil, zh already 中国).
+    'it': 'Italia', 'pt': 'Brasil', 'pl': 'Polska', 'uk': 'Україна', 'nl': 'Nederland',
     'ja': '日本', 'ko': '대한민국', 'zh': '中国', 'cs': 'Česko', 'hu': 'Magyarország',
     'ro': 'România', 'el': 'Ελλάδα', 'fi': 'Suomi', 'sv': 'Sverige', 'da': 'Danmark',
-    'nb': 'Norge', 'lt': 'Lietuva', 'hr': 'Hrvatska', 'sl': 'Slovenija', 'mk': 'Северна Македонија',
+    'lt': 'Lietuva', 'hr': 'Hrvatska', 'sl': 'Slovenija', 'mk': 'Северна Македонија',
     'he': 'ישראל', 'id': 'Indonesia', 'ca': 'Catalunya',
+    'es': 'México', 'vi': 'Việt Nam', 'th': 'ไทย', 'hi': 'भारत', 'ms': 'Malaysia',
 }
 
 
@@ -53,6 +59,19 @@ def default_country(target_lang: str) -> str:
     lang = (target_lang or '').strip().lower()
     code = LANG_CODE_MAP.get(lang, lang)
     return _DEFAULT_COUNTRY.get(code) or f"{lang.capitalize()}-speaking countries"
+
+
+_country_warned = False
+_locale_warned = False
+
+# #224: a language whose norms split by country gets a second one-time note
+# naming the default norm and the alternative: the run already picked one, and
+# a reader of the log must see which (rather than infer it from COUNTRY).
+_LOCALE_NORMS = {
+    'pt': ('Brazilian', 'European Portugal'),
+    'es': ('Latin American', 'España'),
+    'zh': ('Simplified', 'Traditional'),
+}
 
 
 class Config:
@@ -140,7 +159,6 @@ class Config:
             "danish": "da_core_news_lg", "da": "da_core_news_lg",
             "finnish": "fi_core_news_lg", "fi": "fi_core_news_lg",
             "swedish": "sv_core_news_lg", "sv": "sv_core_news_lg",
-            "norwegian": "nb_core_news_lg", "nb": "nb_core_news_lg",
             "korean": "ko_core_news_lg", "ko": "ko_core_news_lg",
             "romanian": "ro_core_news_lg", "ro": "ro_core_news_lg",
             "greek": "el_core_news_lg", "el": "el_core_news_lg",
@@ -163,6 +181,17 @@ class Config:
         # the reviewed .dic stays as the user left it.
         self.dict_auto_save = os.getenv('DICT_AUTO_SAVE', 'false').lower() in ['true', '1', 't', 'on', 'yes']
         self.country = os.getenv('COUNTRY') or default_country(self.target_lang)
+        global _country_warned, _locale_warned
+        # #224: which norm the run got, when the language has two live ones
+        # and COUNTRY did not say - the chosen default is a guess otherwise.
+        _locale_code = (LANG_CODE_MAP.get(self.target_lang.lower(), self.target_lang.lower())
+                        or '').split('-')[0]
+        if not os.getenv('COUNTRY') and _locale_code in _LOCALE_NORMS and not _locale_warned:
+            _locale_warned = True   # every module builds its own Config()
+            _default_norm, _alt_norm = _LOCALE_NORMS[_locale_code]
+            logger.warning(
+                f"default locale {_default_norm} ({_locale_code}) in use; alternative "
+                f"{_alt_norm} - set COUNTRY to pick it explicitly.")
         
         # Determine default model from mapping if not specified in ENV
         # A language without its own spaCy pipeline (Turkish, Hungarian,

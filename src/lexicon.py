@@ -99,7 +99,7 @@ _NLTK_STOPWORDS = {
     'nl': 'dutch', 'en': 'english', 'fi': 'finnish', 'fr': 'french',
     'de': 'german', 'el': 'greek', 'he': 'hebrew', 'hu': 'hungarian',
     'id': 'indonesian', 'it': 'italian', 'kk': 'kazakh', 'ne': 'nepali',
-    'nb': 'norwegian', 'pt': 'portuguese', 'ro': 'romanian', 'ru': 'russian',
+    'pt': 'portuguese', 'ro': 'romanian', 'ru': 'russian',   # #224: nb dropped
     'sl': 'slovene', 'es': 'spanish', 'sv': 'swedish', 'tg': 'tajik',
     'ta': 'tamil', 'tr': 'turkish',
 }
@@ -108,7 +108,7 @@ _NLTK_STOPWORDS = {
 _SNOWBALL = {
     'ar': 'arabic', 'da': 'danish', 'nl': 'dutch', 'en': 'english',
     'fi': 'finnish', 'fr': 'french', 'de': 'german', 'hu': 'hungarian',
-    'it': 'italian', 'nb': 'norwegian', 'pt': 'portuguese', 'ro': 'romanian',
+    'it': 'italian', 'pt': 'portuguese', 'ro': 'romanian',   # #224: nb dropped
     'ru': 'russian', 'es': 'spanish', 'sv': 'swedish',
 }
 
@@ -160,7 +160,7 @@ def language_name(lang: str) -> str:
 # Languages written in the Latin alphabet. For them "the output is still
 # mostly Latin letters" says nothing about whether it was translated.
 _LATIN_SCRIPT = {
-    'en', 'fr', 'de', 'es', 'it', 'pt', 'nl', 'pl', 'ca', 'da', 'fi', 'sv', 'nb', 'ro',
+    'en', 'fr', 'de', 'es', 'it', 'pt', 'nl', 'pl', 'ca', 'da', 'fi', 'sv', 'ro',
     'lt', 'lv', 'et', 'hr', 'sl', 'sk', 'cs', 'hu', 'tr', 'az', 'id', 'ms', 'vi', 'sq',
     'eu', 'gl', 'is', 'ga', 'cy', 'af', 'sw', 'tl', 'uz',
 }

@@ -32,7 +32,7 @@ _NOTES_TITLE = {
     'ru': 'Примечания', 'uk': 'Примітки', 'tr': 'Notlar', 'de': 'Anmerkungen', 'fr': 'Notes',
     'es': 'Notas', 'pt': 'Notas', 'it': 'Note', 'pl': 'Przypisy', 'nl': 'Noten', 'cs': 'Poznámky',
     'zh': '注释', 'ja': '注', 'ko': '주석', 'en': 'Notes', 'hu': 'Jegyzetek', 'ro': 'Note',
-    'sv': 'Noter', 'da': 'Noter', 'nb': 'Noter', 'fi': 'Huomautukset', 'el': 'Σημειώσεις',
+    'sv': 'Noter', 'da': 'Noter', 'fi': 'Huomautukset', 'el': 'Σημειώσεις',   # #224: nb dropped
     'he': 'הערות', 'ar': 'ملاحظات', 'id': 'Catatan', 'ca': 'Notes', 'hr': 'Bilješke',
     'sl': 'Opombe', 'lt': 'Pastabos', 'mk': 'Белешки',
 }
