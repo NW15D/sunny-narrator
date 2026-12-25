@@ -356,6 +356,43 @@ def _min_term_length(term: str) -> int:
     return 2 if lexicon.is_unspaced(term) else 4
 
 
+def _split_candidate_blocks(text: str) -> tuple:
+    """(synopsis, blocks): the text without its <genders>/<terms> blocks and the
+    two block bodies in the (PERSON, TERM) order; None for a missing block."""
+    synopsis = text or ""
+    blocks = []
+    for block_re in (_GENDERS_BLOCK_RE, _TERMS_BLOCK_RE):
+        match = block_re.search(synopsis)
+        blocks.append(match.group(1) if match else None)
+        if match:
+            synopsis = synopsis[:match.start()] + synopsis[match.end():]
+    return synopsis, blocks
+
+
+def _candidate_fields(line: str, category: str) -> tuple:
+    """(source, target, gender) of one line of a block, or None when the line is
+    not a candidate: a malformed line (a blank one is such a line too)."""
+    parts = [p.strip().strip('"\'*-').strip() for p in line.split('|')]
+    if len(parts) != (3 if category == 'PERSON' else 2):
+        return None
+    source, target = parts[0], parts[1]
+    gender = parts[2].lower() if category == 'PERSON' else ''
+    return source, target, gender
+
+
+def _term_candidate_ok(source: str, target: str, plain_source: str,
+                       source_lang: str, stop_words) -> bool:
+    """A TERM candidate stands in the source chunk (inflected forms by stems) and
+    is long and unusual enough to become a .dic key."""
+    if (len(source) < _min_term_length(source)
+            or lexicon.is_stop_word(source, stop_words)
+            or source.lower() == target.lower()):
+        return False
+    found = (lexicon.find_terms(plain_source, [source], source_lang) if source_lang
+             else source.lower() in plain_source.lower())
+    return bool(found)
+
+
 def extract_dictionary_candidates(text: str, source_text: str,
                                   source_lang: str = "") -> Tuple[str, List[Dict[str, str]]]:
     """
@@ -370,13 +407,7 @@ def extract_dictionary_candidates(text: str, source_text: str,
     there inflected (the prompt asks for its base form), so terms are looked
     up with lexicon.find_terms (stems) instead of as a substring.
     """
-    synopsis = text or ""
-    blocks = []
-    for block_re in (_GENDERS_BLOCK_RE, _TERMS_BLOCK_RE):
-        match = block_re.search(synopsis)
-        blocks.append(match.group(1) if match else None)
-        if match:
-            synopsis = synopsis[:match.start()] + synopsis[match.end():]
+    synopsis, blocks = _split_candidate_blocks(text)
     if blocks == [None, None]:
         return text, []
     synopsis = synopsis.strip()
@@ -386,11 +417,10 @@ def extract_dictionary_candidates(text: str, source_text: str,
     candidates, seen = [], set()
     for category, block in zip(('PERSON', 'TERM'), blocks):
         for line in (block or "").splitlines():
-            parts = [p.strip().strip('"\'*-').strip() for p in line.split('|')]
-            if len(parts) != (3 if category == 'PERSON' else 2):
+            fields = _candidate_fields(line, category)
+            if fields is None:
                 continue
-            source, target = parts[0], parts[1]
-            gender = parts[2].lower() if category == 'PERSON' else ''
+            source, target, gender = fields
             if not source or not target or source.lower() in seen:
                 continue
             if _placeholder_target(target):
@@ -402,15 +432,8 @@ def extract_dictionary_candidates(text: str, source_text: str,
             if category == 'PERSON':
                 if gender not in _VALID_GENDERS or source.lower() not in source_lower:
                     continue
-            else:
-                if (len(source) < _min_term_length(source)
-                        or lexicon.is_stop_word(source, stop_words)
-                        or source.lower() == target.lower()):
-                    continue
-                found = (lexicon.find_terms(plain_source, [source], source_lang) if source_lang
-                         else source.lower() in source_lower)
-                if not found:
-                    continue
+            elif not _term_candidate_ok(source, target, plain_source, source_lang, stop_words):
+                continue
             seen.add(source.lower())
             candidates.append({'source': source, 'target': target, 'gender': gender, 'category': category})
     return synopsis, candidates
@@ -546,6 +569,88 @@ MAX_TOKENS_PER_CHUNK = config.max_len_chunk * 2  # 2x chunk size for translation
 # Dual-LLM Translation Pipeline
 # =============================================================================
 
+def _use_sys_not_promt(role: 'LLMRole', override: Optional[bool] = None) -> bool:
+    """Whether this call merges the system prompt into the user turn: the
+    per-call answer of a stage that knows its model wins, else the config flag
+    of the role."""
+    if override is not None:
+        return override
+    if role == LLMRole.TRANSLATE:
+        return config.sys_not_promt_translate
+    return config.sys_not_promt_proofread
+
+
+def _json_mode_disabled(role: 'LLMRole') -> bool:
+    """The config flag that keeps a local model out of JSON mode."""
+    if role == LLMRole.TRANSLATE:
+        return config.disable_json_mode_translate
+    return config.disable_json_mode_proofread
+
+
+def _build_messages(system_prompt: str, user_prompt: str, merged: bool) -> list:
+    """The messages of the request: one merged user turn, or system and user
+    turns of their own."""
+    if merged and system_prompt:
+        return [{"role": "user", "content": f"{system_prompt}\n\n{user_prompt}"}]
+    messages = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    messages.append({"role": "user", "content": user_prompt})
+    return messages
+
+
+def _logged_prompts(system_prompt: str, user_prompt: str, merged: bool) -> tuple:
+    """(system, user) as the run log shows them: a merged-away system prompt is
+    logged together with the user one."""
+    if not merged:
+        return system_prompt, user_prompt
+    return "", (f"{system_prompt}\n\n{user_prompt}" if system_prompt else user_prompt)
+
+
+def _log_response_structure(role: 'LLMRole', response) -> None:
+    """The debug dump of one answer: its shape, the content type and length,
+    the reasoning, the usage details and the tool calls."""
+    if not config.debug:
+        return
+    try:
+        logger.debug(f"LLM Raw Response [{role.value}]: choices={len(response.choices)}, model={response.model}")
+        if not response.choices:
+            return
+        msg = response.choices[0].message
+        content_type = type(msg.content).__name__ if msg else 'no message'
+        content_len = len(msg.content) if msg and msg.content else 0
+        content_is_none = msg.content is None if msg else True
+        logger.debug(f"  message.content: type={content_type}, len={content_len}, is_none={content_is_none}")
+        # Log reasoning tokens if present (gemma4 thinking mode)
+        if hasattr(msg, 'reasoning') and msg.reasoning:
+            logger.debug(f"  message.reasoning: {len(msg.reasoning)} chars (thinking mode detected!)")
+        if hasattr(response, 'usage') and response.usage:
+            # Check for separate reasoning/completion tokens
+            if hasattr(response.usage, 'completion_tokens_details'):
+                details = response.usage.completion_tokens_details
+                if details:
+                    logger.debug(f"  completion_tokens_details: {details}")
+        if hasattr(msg, 'tool_calls') and msg.tool_calls:
+            logger.debug(f"  tool_calls={msg.tool_calls}")
+    except Exception as e:
+        logger.debug(f"Error logging response: {e}")
+
+
+def _usage_tokens(response, role: 'LLMRole', result, track: bool) -> tuple:
+    """(total, input, output) tokens of the answer; zero when the caller asked
+    not to track them or the answer carries no usage."""
+    if not (track and hasattr(response, 'usage') and response.usage):
+        if config.debug:
+            logger.debug(f"LLM Response [{role.value}]: {len(result) if result else 0} chars")
+        return 0, 0, 0
+    tokens_used = response.usage.total_tokens or 0
+    tokens_input = response.usage.prompt_tokens or 0
+    tokens_output = response.usage.completion_tokens or 0
+    if config.debug:
+        logger.debug(f"LLM Response [{role.value}]: {len(result) if result else 0} chars, {tokens_used} tokens")
+    return tokens_used, tokens_input, tokens_output
+
+
 class LLMService:
     """Service for LLM interactions with role-based client selection."""
     
@@ -615,6 +720,95 @@ class LLMService:
             else:
                 return config.temp_proofread
     
+    def _call_target(self, role: 'LLMRole', stage: Optional['TranslationStage'],
+                     temperature: Optional[float]) -> tuple:
+        """(client, model, temperature) of this call: the temperature of the
+        stage when one is given, else the role default; an explicit temperature
+        (the smart retry of an empty answer) wins over both."""
+        client, model, temp = self.get_client(role)
+        if stage is not None:
+            temp = self.get_temperature_for_stage(stage, role)
+        if temperature is not None:
+            temp = temperature
+        return client, model, temp
+
+    @staticmethod
+    def _request_with_retries(client, comp_kwargs: dict, role: 'LLMRole',
+                              model: str) -> tuple:
+        """(response, comp_kwargs) of the one request: a network or rate-limit
+        error is repeated after the exponential backoff (2, 4, 8 s, capped
+        at 30)."""
+        max_retries = 3
+        for attempt in range(max_retries):
+            try:
+                return client.chat.completions.create(**comp_kwargs), comp_kwargs
+            except Exception as e:
+                if attempt == max_retries - 1:
+                    raise
+                wait = min(2 ** attempt * 2, 30)
+                logger.warning(f"API error (attempt {attempt+1}/{max_retries}): {e}. Retrying in {wait}s")
+                time.sleep(wait)
+
+    def _empty_response(self, role: 'LLMRole', user_prompt: str, system_prompt: str,
+                        result, tokens_used: int, temp: float, max_tokens: int,
+                        json_mode: bool, stage: Optional['TranslationStage'], retry_count: int,
+                        track_tokens: bool, allow_empty: bool,
+                        use_sys_not_promt: bool) -> tuple:
+        """The answer of an empty response: accepted when the stage allows it,
+        else a smart retry with a lower temperature and an enhanced instruction
+        (JSON mode off on the final retry, no system turn for a model that has
+        none), at most 2 retries."""
+        if allow_empty:
+            # For stages where empty response is acceptable (e.g., synopsis)
+            logger.debug(f"Empty response for [{role.value}] - continuing (allow_empty=True)")
+            return result or "", tokens_used
+
+        logger.error(f"ERROR - Ответ 0 [{role.value}]: LLM returned empty response (retry {retry_count + 1}/2)")
+        if retry_count >= 2:  # Max 2 retries
+            logger.error(f"Max retries exceeded for [{role.value}], returning empty result")
+            return result, tokens_used
+
+        # Smart retry: modify parameters
+        enhanced_temp = temp * (0.5 ** (retry_count + 1))  # Lower temp
+        enhanced_system = system_prompt + "\nIMPORTANT: If you cannot translate, return the original text unchanged."
+
+        # For JSON mode, add specific fallback instruction
+        retry_json_mode = json_mode
+        if json_mode:
+            enhanced_system += '\nIf no translation, return: {"translation": "ORIGINAL_TEXT"}'
+
+        # FIX #3: On the final retry (retry_count >= 1), disable JSON mode and thinking
+        # to maximize chance of getting ANY response content.
+        if retry_count >= 1:
+            retry_json_mode = False
+            logger.debug(f"Final retry [{role.value}]: JSON mode DISABLED for max compatibility")
+
+        logger.debug(f"Smart retry {retry_count + 1}: temp={enhanced_temp:.4f}, enhanced_prompt=True, json_mode={retry_json_mode}")
+
+        # Small delay before retry
+        time.sleep(0.5)
+        retry_result, retry_tokens = self.complete(
+            role=role,
+            system_prompt=enhanced_system,  # Use enhanced system prompt
+            user_prompt=user_prompt,
+            max_tokens=max_tokens,
+            json_mode=retry_json_mode,
+            stage=stage,
+            retry_count=retry_count + 1,
+            track_tokens=track_tokens,
+            allow_empty=allow_empty,
+            temperature=enhanced_temp,  # Pass modified temperature
+            # the resolved value, not None: a retry of a call the model was
+            # given in one message must not answer with a system turn the
+            # model has no trained place for
+            sys_not_promt=use_sys_not_promt
+        )
+
+        # Add retry tokens to metrics
+        if retry_tokens > 0:
+            metrics.log_retry(retry_tokens, f"Empty response retry [{role.value}]")
+        return retry_result, retry_tokens
+
     def complete(
         self,
         role: LLMRole,
@@ -666,37 +860,17 @@ class LLMService:
         # Start timing for LLM call logging
         call_start_time = time.time()
         
-        client, model, temp = self.get_client(role)
+        client, model, temp = self._call_target(role, stage, temperature)
         
-        # Use stage-specific temperature if provided
-        if stage is not None:
-            temp = self.get_temperature_for_stage(stage, role)
-        
-        # Override temperature if provided (for smart retry)
-        if temperature is not None:
-            temp = temperature
-        
-        # Determine if we need to merge system prompt into user prompt
-        # Models that DON'T support system prompts: Gemma 2, Gemma 3
-        # Config flags: config.sys_not_promt_translate / config.sys_not_promt_proofread
-        use_sys_not_promt = False
-
-        if sys_not_promt is not None:
-            # a stage that knows its model has no trained system turn (the native
-            # Hy-MT arm of #204) says so per call; nothing else overrides the flag
-            use_sys_not_promt = sys_not_promt
-        elif role == LLMRole.TRANSLATE:
-            use_sys_not_promt = config.sys_not_promt_translate
-        else:
-            use_sys_not_promt = config.sys_not_promt_proofread
+        # Models that DON'T support system prompts (Gemma 2/3) take the system
+        # prompt merged into the user turn: config.sys_not_promt_translate /
+        # config.sys_not_promt_proofread, or the per-call answer of a stage that
+        # knows its model (the native Hy-MT arm of #204).
+        use_sys_not_promt = _use_sys_not_promt(role, sys_not_promt)
         
         # Check if JSON mode should be disabled for this role (for local LLMs)
         # But allow force_json_mode to override (for vocabulary translation)
-        disable_json = False
-        if role == LLMRole.TRANSLATE:
-            disable_json = config.disable_json_mode_translate
-        else:
-            disable_json = config.disable_json_mode_proofread
+        disable_json = _json_mode_disabled(role)
         
         # force_json_mode passed as parameter (not from kwargs)
         if disable_json and json_mode and not force_json_mode:
@@ -704,17 +878,7 @@ class LLMService:
             if config.debug:
                 logger.debug(f"JSON mode disabled for {role.value} LLM via config")
         
-        messages = []
-        
-        if use_sys_not_promt and system_prompt:
-            # Merge system prompt into user prompt (for Gemma and similar)
-            merged_prompt = f"{system_prompt}\n\n{user_prompt}"
-            messages.append({"role": "user", "content": merged_prompt})
-        else:
-            # Standard mode: separate system and user messages
-            if system_prompt:
-                messages.append({"role": "system", "content": system_prompt})
-            messages.append({"role": "user", "content": user_prompt})
+        messages = _build_messages(system_prompt, user_prompt, use_sys_not_promt)
         
         comp_kwargs = {
             "model": model,
@@ -751,45 +915,14 @@ class LLMService:
             logger.debug(f"LLM Request [{role.value}]: {model}, {len(user_prompt)} chars, temp={temp:.2f}, sys_not_promt={use_sys_not_promt}, json_mode={json_mode}")
         
         # Store prompts for logging (before potential merge)
-        log_system_prompt = system_prompt if not use_sys_not_promt else ""
-        log_user_prompt = user_prompt if not use_sys_not_promt else (f"{system_prompt}\n\n{user_prompt}" if system_prompt else user_prompt)
+        log_system_prompt, log_user_prompt = _logged_prompts(system_prompt, user_prompt,
+                                                             use_sys_not_promt)
         
         # Exponential backoff for API errors (network, rate limits, etc.)
-        max_retries = 3
-        for attempt in range(max_retries):
-            try:
-                response = client.chat.completions.create(**comp_kwargs)
-                break
-            except Exception as e:
-                if attempt == max_retries - 1:
-                    raise
-                wait = min(2 ** attempt * 2, 30)
-                logger.warning(f"API error (attempt {attempt+1}/{max_retries}): {e}. Retrying in {wait}s")
-                time.sleep(wait)
+        response, comp_kwargs = self._request_with_retries(client, comp_kwargs, role, model)
         
         # Debug: log full response structure
-        if config.debug:
-            try:
-                logger.debug(f"LLM Raw Response [{role.value}]: choices={len(response.choices)}, model={response.model}")
-                if response.choices:
-                    msg = response.choices[0].message
-                    content_type = type(msg.content).__name__ if msg else 'no message'
-                    content_len = len(msg.content) if msg and msg.content else 0
-                    content_is_none = msg.content is None if msg else True
-                    logger.debug(f"  message.content: type={content_type}, len={content_len}, is_none={content_is_none}")
-                    # Log reasoning tokens if present (gemma4 thinking mode)
-                    if hasattr(msg, 'reasoning') and msg.reasoning:
-                        logger.debug(f"  message.reasoning: {len(msg.reasoning)} chars (thinking mode detected!)")
-                    if hasattr(response, 'usage') and response.usage:
-                        # Check for separate reasoning/completion tokens
-                        if hasattr(response.usage, 'completion_tokens_details'):
-                            details = response.usage.completion_tokens_details
-                            if details:
-                                logger.debug(f"  completion_tokens_details: {details}")
-                    if hasattr(msg, 'tool_calls') and msg.tool_calls:
-                        logger.debug(f"  tool_calls={msg.tool_calls}")
-            except Exception as e:
-                logger.debug(f"Error logging response: {e}")
+        _log_response_structure(role, response)
         
         _choice = response.choices[0]
         # C12: truncated response must fail loudly, not produce partial translation
@@ -801,18 +934,8 @@ class LLMService:
         result = _choice.message.content
         
         # Extract token usage from response
-        tokens_used = 0
-        tokens_input = 0
-        tokens_output = 0
-        if track_tokens and hasattr(response, 'usage') and response.usage:
-            tokens_used = response.usage.total_tokens or 0
-            tokens_input = response.usage.prompt_tokens or 0
-            tokens_output = response.usage.completion_tokens or 0
-            if config.debug:
-                logger.debug(f"LLM Response [{role.value}]: {len(result) if result else 0} chars, {tokens_used} tokens")
-        else:
-            if config.debug:
-                logger.debug(f"LLM Response [{role.value}]: {len(result) if result else 0} chars")
+        tokens_used, tokens_input, tokens_output = _usage_tokens(response, role, result,
+                                                                 track_tokens)
         
         # Log LLM call if not a retry (avoid duplicate logs)
         if retry_count == 0 and config.llm_logging_enabled:
@@ -838,61 +961,126 @@ class LLMService:
             logger.warning(f"⚠️ EMPTY RESPONSE [{role.value}]: LLM returned {tokens_used} tokens but result=None/empty")
         
         if not result or len(result.strip()) == 0:
-            if allow_empty:
-                # For stages where empty response is acceptable (e.g., synopsis)
-                logger.debug(f"Empty response for [{role.value}] - continuing (allow_empty=True)")
-                return result or "", tokens_used
-            
-            logger.error(f"ERROR - Ответ 0 [{role.value}]: LLM returned empty response (retry {retry_count + 1}/2)")
-            if retry_count < 2:  # Max 2 retries
-                # Smart retry: modify parameters
-                enhanced_temp = temp * (0.5 ** (retry_count + 1))  # Lower temp
-                enhanced_system = system_prompt + "\nIMPORTANT: If you cannot translate, return the original text unchanged."
-                
-                # For JSON mode, add specific fallback instruction
-                retry_json_mode = json_mode
-                if json_mode:
-                    enhanced_system += '\nIf no translation, return: {"translation": "ORIGINAL_TEXT"}'
-                
-                # FIX #3: On the final retry (retry_count >= 1), disable JSON mode and thinking
-                # to maximize chance of getting ANY response content.
-                if retry_count >= 1:
-                    retry_json_mode = False
-                    logger.debug(f"Final retry [{role.value}]: JSON mode DISABLED for max compatibility")
-                
-                logger.debug(f"Smart retry {retry_count + 1}: temp={enhanced_temp:.4f}, enhanced_prompt=True, json_mode={retry_json_mode}")
-                
-                # Small delay before retry
-                time.sleep(0.5)
-                retry_result, retry_tokens = self.complete(
-                    role=role,
-                    system_prompt=enhanced_system,  # Use enhanced system prompt
-                    user_prompt=user_prompt,
-                    max_tokens=max_tokens,
-                    json_mode=retry_json_mode,
-                    stage=stage,
-                    retry_count=retry_count + 1,
-                    track_tokens=track_tokens,
-                    allow_empty=allow_empty,
-                    temperature=enhanced_temp,  # Pass modified temperature
-                    # the resolved value, not None: a retry of a call the model was
-                    # given in one message must not answer with a system turn the
-                    # model has no trained place for
-                    sys_not_promt=use_sys_not_promt
-                )
-                
-                # Add retry tokens to metrics
-                if retry_tokens > 0:
-                    metrics.log_retry(retry_tokens, f"Empty response retry [{role.value}]")
-                return retry_result, retry_tokens
-            else:
-                logger.error(f"Max retries exceeded for [{role.value}], returning empty result")
-        
+            return self._empty_response(role, user_prompt, system_prompt, result, tokens_used,
+                                        temp, max_tokens, json_mode, stage, retry_count,
+                                        track_tokens, allow_empty, use_sys_not_promt)
+
         return result, tokens_used
 
 
 # Global LLM service instance (for pipeline - returns tuple)
 llm_service = LLMService()
+
+
+def _initial_user_prompt(context: 'TranslationContext', json_mode: bool, hy_native: bool) -> str:
+    """The user turn of the INITIAL stage: the JSON contract, the FB2 xml one
+    (markup must survive), the Hy-MT3 native one (glossary as `X translates to
+    Y` lines, languages by full name) or the plain text one."""
+    if json_mode:
+        json_input = json.dumps({
+            "source": context.source_text,
+            "source_lang": context.source_lang,
+            "target_lang": context.target_lang,
+            "country": context.country,
+            "vocabulary": context.vocab_dict or {},
+            "synopsis": context.outline_text or ""
+        }, ensure_ascii=False)
+        return config.get_prompt(
+            "initial_translation_json", "user_text",
+            json_input=json_input
+        )
+    if context.style == "xml":
+        # Format vocab for prompt: prefer vocab_entries, fallback to vocab_dict
+        vocab_str = _format_vocab_for_prompt(
+            vocab_dict=context.vocab_dict,
+            vocab_entries=context.vocab_entries
+        )
+        return config.get_prompt(
+            "initial_translation", "user_xml",
+            source_lang=context.source_lang,
+            target_lang=context.target_lang,
+            outline_text=context.outline_text,
+            vocab_dict=vocab_str,
+            source_text=context.source_text
+        )
+    if hy_native:
+        # Hy-MT3 native contract (#204 follow-up): the glossary goes in as
+        # `X translates to Y` lines under the prompt's reference header,
+        # the languages as full names — served aliases (hy-mt3-30b-a3b)
+        # reach this branch too, not only MODEL_TRANSLATE=Hunyuan.
+        vocab_str = _format_hy_mt3(
+            vocab_dict=context.vocab_dict,
+            vocab_entries=context.vocab_entries
+        )
+        return config.get_prompt(
+            "initial_translation", "user_hunyuan",
+            source_lang=_hy_mt3_lang(context.source_lang),
+            target_lang=_hy_mt3_lang(context.target_lang),
+            outline_text=context.outline_text,
+            vocab_dict=vocab_str,
+            source_text=context.source_text
+        )
+    # Format vocab for prompt: prefer vocab_entries, fallback to vocab_dict
+    vocab_str = _format_vocab_for_prompt(
+        vocab_dict=context.vocab_dict,
+        vocab_entries=context.vocab_entries
+    )
+    return config.get_prompt(
+        "initial_translation", "user_text",
+        source_lang=context.source_lang,
+        target_lang=context.target_lang,
+        outline_text=context.outline_text,
+        vocab_dict=vocab_str,
+        source_text=context.source_text
+    )
+
+
+def _retry_empty_initial(system_prompt: str, user_prompt: str, hy_native: bool) -> tuple:
+    """(text, tokens) of the one retry of an answer that went empty after the
+    wrapper tags were stripped."""
+    logger.error("Text became empty after remove_tags, retrying...")
+    retry_text, retry_tokens = llm_service.complete(
+        role=LLMRole.TRANSLATE,
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        max_tokens=MAX_TOKENS_PER_CHUNK,
+        stage=TranslationStage.INITIAL,
+        sys_not_promt=True if hy_native else None
+    )
+    text = remove_tags_with_check(retry_text, "initial_translation_retry", LLMRole.TRANSLATE)
+    if retry_tokens > 0:
+        metrics.log_retry(retry_tokens, "Empty after remove_tags retry [initial]")
+    return text, retry_tokens
+
+
+def _retry_wrong_language(text: str, system_prompt: str, user_prompt: str, hy_native: bool,
+                          context: 'TranslationContext') -> tuple:
+    """(text, tokens) of the one retry of an answer written in the source
+    language: the retry replaces the first answer only when it is closer to a
+    translation (fewer of the source's words)."""
+    logger.error("Translation returned in wrong language! Retrying...")
+    # Retry once with stronger instruction
+    user_prompt = (f"Translate into {context.target_lang} only; do not output "
+                   f"{context.source_lang} text.\n\n{user_prompt}")
+    retry_text, retry_tokens = llm_service.complete(
+        role=LLMRole.TRANSLATE,
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        max_tokens=MAX_TOKENS_PER_CHUNK,
+        stage=TranslationStage.INITIAL,
+        sys_not_promt=True if hy_native else None
+    )
+    retry_text = remove_tags_with_check(retry_text, "initial_translation_retry", LLMRole.TRANSLATE)
+    metrics.log_language_mismatch(retry_tokens)
+    # The check can be wrong on a short chunk full of shared words:
+    # the retry replaces the first answer only when it is closer to
+    # a translation (fewer of the source's words)
+    first = _source_word_share(text, context.source_text) or 0.0
+    retried = _source_word_share(retry_text, context.source_text) or 0.0
+    if retry_text and retried < first:
+        return retry_text, retry_tokens
+    logger.warning("Retry is not more translated than the first answer; keeping the first")
+    return text, retry_tokens
 
 
 class TranslationPipeline:
@@ -943,73 +1131,8 @@ class TranslationPipeline:
         json_mode = arm == 'json'
         note_initial_prompt(arm)
 
-        if json_mode:
-            json_input = json.dumps({
-                "source": context.source_text,
-                "source_lang": context.source_lang,
-                "target_lang": context.target_lang,
-                "country": context.country,
-                "vocabulary": context.vocab_dict or {},
-                "synopsis": context.outline_text or ""
-            }, ensure_ascii=False)
-            
-            prompt_style = "json"
-        else:
-            json_input = None
-            prompt_style = context.style
-        
-        if prompt_style == "json":
-            user_prompt = config.get_prompt(
-                "initial_translation_json", "user_text",
-                json_input=json_input
-            )
-            system_prompt = config.get_prompt("initial_translation_json", "system")
-        elif context.style == "xml":
-            # Format vocab for prompt: prefer vocab_entries, fallback to vocab_dict
-            vocab_str = _format_vocab_for_prompt(
-                vocab_dict=context.vocab_dict,
-                vocab_entries=context.vocab_entries
-            )
-            user_prompt = config.get_prompt(
-                "initial_translation", "user_xml",
-                source_lang=context.source_lang,
-                target_lang=context.target_lang,
-                outline_text=context.outline_text,
-                vocab_dict=vocab_str,
-                source_text=context.source_text
-            )
-        elif hy_native:
-            # Hy-MT3 native contract (#204 follow-up): the glossary goes in as
-            # `X translates to Y` lines under the prompt's reference header,
-            # the languages as full names — served aliases (hy-mt3-30b-a3b)
-            # reach this branch too, not only MODEL_TRANSLATE=Hunyuan.
-            vocab_str = _format_hy_mt3(
-                vocab_dict=context.vocab_dict,
-                vocab_entries=context.vocab_entries
-            )
-            user_prompt = config.get_prompt(
-                "initial_translation", "user_hunyuan",
-                source_lang=_hy_mt3_lang(context.source_lang),
-                target_lang=_hy_mt3_lang(context.target_lang),
-                outline_text=context.outline_text,
-                vocab_dict=vocab_str,
-                source_text=context.source_text
-            )
-        else:
-            # Format vocab for prompt: prefer vocab_entries, fallback to vocab_dict
-            vocab_str = _format_vocab_for_prompt(
-                vocab_dict=context.vocab_dict,
-                vocab_entries=context.vocab_entries
-            )
-            user_prompt = config.get_prompt(
-                "initial_translation", "user_text",
-                source_lang=context.source_lang,
-                target_lang=context.target_lang,
-                outline_text=context.outline_text,
-                vocab_dict=vocab_str,
-                source_text=context.source_text
-            )
-        
+        user_prompt = _initial_user_prompt(context, json_mode, hy_native)
+
         # Use initial_translation_json category when json_mode is enabled
         prompt_category = "initial_translation_json" if json_mode else "initial_translation"
         system_prompt = config.get_prompt(prompt_category, "system")
@@ -1031,47 +1154,15 @@ class TranslationPipeline:
         
         # Retry if text became empty after remove_tags
         if not text or len(text.strip()) == 0:
-            logger.error("Text became empty after remove_tags, retrying...")
-            retry_text, retry_tokens = llm_service.complete(
-                role=LLMRole.TRANSLATE,
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                max_tokens=MAX_TOKENS_PER_CHUNK,
-                stage=TranslationStage.INITIAL,
-                sys_not_promt=True if hy_native else None
-            )
-            text = remove_tags_with_check(retry_text, "initial_translation_retry", LLMRole.TRANSLATE)
+            text, retry_tokens = _retry_empty_initial(system_prompt, user_prompt, hy_native)
             tokens_used += retry_tokens
-            if retry_tokens > 0:
-                metrics.log_retry(retry_tokens, "Empty after remove_tags retry [initial]")
-        
+
         # Check if translation is in correct language (detect if LLM returned source language)
         if _detect_language_mismatch(text, context.target_lang, context.source_text):
-            logger.error("Translation returned in wrong language! Retrying...")
-            # Retry once with stronger instruction
-            user_prompt = (f"Translate into {context.target_lang} only; do not output "
-                           f"{context.source_lang} text.\n\n{user_prompt}")
-            retry_text, retry_tokens = llm_service.complete(
-                role=LLMRole.TRANSLATE,
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                max_tokens=MAX_TOKENS_PER_CHUNK,
-                stage=TranslationStage.INITIAL,
-                sys_not_promt=True if hy_native else None
-            )
-            retry_text = remove_tags_with_check(retry_text, "initial_translation_retry", LLMRole.TRANSLATE)
+            text, retry_tokens = _retry_wrong_language(text, system_prompt, user_prompt, hy_native,
+                                                      context)
             tokens_used += retry_tokens
-            metrics.log_language_mismatch(retry_tokens)
-            # The check can be wrong on a short chunk full of shared words:
-            # the retry replaces the first answer only when it is closer to
-            # a translation (fewer of the source's words)
-            first = _source_word_share(text, context.source_text) or 0.0
-            retried = _source_word_share(retry_text, context.source_text) or 0.0
-            if retry_text and retried < first:
-                text = retry_text
-            else:
-                logger.warning("Retry is not more translated than the first answer; keeping the first")
-        
+
         return TranslationResult(
             stage=TranslationStage.INITIAL,
             llm_role=LLMRole.TRANSLATE,
@@ -1556,6 +1647,45 @@ def _split_failed_chunk(source_text: str, style: str):
     return (halves, join_paragraph_halves) if halves else None
 
 
+def _split_halves(source_text: str, style: str):
+    """((part1, part2), rejoin) of a length split, or None when the chunk is a
+    single block that cannot be split (kept as it is). xml splits between
+    blocks to stay well-formed; a single huge block is cut at a sentence end."""
+    part1, part2 = (split_in_two(source_text) if style == 'xml'
+                    else split_text_smartly(source_text))
+    rejoin = None
+    if not part2.strip():
+        # A single block: split a huge paragraph at a sentence end and
+        # glue the two translations back into one paragraph.
+        halves = split_paragraph_in_two(source_text)
+        if halves:
+            (part1, part2), rejoin = halves, join_paragraph_halves
+        else:
+            logger.warning("Chunk is a single FB2 block and cannot be split; keeping its translation")
+            return None
+    return (part1, part2), rejoin
+
+
+def _retry_empty_translation(source_lang: str, target_lang: str, source_text: str,
+                            outline_text: str, vocab_dict: dict, vocab_entries: list,
+                            country: str, style: str, fast_mode: bool, depth: int,
+                            _llm_call_count: list, candidate_sink: list) -> tuple:
+    """An empty translation is retried on the same chunk (not split: there is no
+    text to split), at most until the depth or the call cap."""
+    metrics.log_failure("Empty translation from LLM")
+    logger.error(f"EMPTY TRANSLATION at depth {depth}: LLM returned empty result")
+    if depth < MAX_DEPTH and _llm_call_count[0] < MAX_LLM_CALLS_PER_CHUNK:
+        logger.error(f"Retrying translation at depth {depth}...")
+        return translate_chunk(
+            source_lang, target_lang, source_text, outline_text,
+            vocab_dict, vocab_entries, country, style, fast_mode, depth + 1,
+            _llm_call_count=_llm_call_count, candidate_sink=candidate_sink
+        )
+    if _llm_call_count[0] >= MAX_LLM_CALLS_PER_CHUNK:
+        logger.warning(f"LLM call cap ({MAX_LLM_CALLS_PER_CHUNK}) reached, stopping recursion")
+    return "", ""
+
+
 def translate_chunk(source_lang: str, target_lang: str, source_text: str,
                     outline_text: str, vocab_dict: dict, vocab_entries: list = None,
                     country: str = "", style: str = "text", fast_mode: bool = False,
@@ -1654,19 +1784,10 @@ def translate_chunk(source_lang: str, target_lang: str, source_text: str,
     
     # Check for empty translation (indicates LLM failure)
     if not state.final_translation or len(state.final_translation.strip()) == 0:
-        metrics.log_failure("Empty translation from LLM")
-        logger.error(f"EMPTY TRANSLATION at depth {depth}: LLM returned empty result")
-        # Don't rechunk - retry with same chunk
-        if depth < MAX_DEPTH and _llm_call_count[0] < MAX_LLM_CALLS_PER_CHUNK:
-            logger.error(f"Retrying translation at depth {depth}...")
-            return translate_chunk(
-                source_lang, target_lang, source_text, outline_text,
-                vocab_dict, vocab_entries, country, style, fast_mode, depth + 1,
-                _llm_call_count=_llm_call_count, candidate_sink=candidate_sink
-            )
-        if _llm_call_count[0] >= MAX_LLM_CALLS_PER_CHUNK:
-            logger.warning(f"LLM call cap ({MAX_LLM_CALLS_PER_CHUNK}) reached, stopping recursion")
-        return "", ""
+        return _retry_empty_translation(
+            source_lang, target_lang, source_text, outline_text,
+            vocab_dict, vocab_entries, country, style, fast_mode, depth,
+            _llm_call_count, candidate_sink)
     
     # Rechunking if needed (ERROR logging). FB2 ("xml") chunks are split
     # between blocks so both halves stay well-formed; a single block that
@@ -1674,17 +1795,11 @@ def translate_chunk(source_lang: str, target_lang: str, source_text: str,
     do_split = should_split and depth < MAX_DEPTH
     rejoin = None
     if do_split:
-        part1, part2 = (split_in_two(source_text) if style == 'xml'
-                        else split_text_smartly(source_text))
-        if not part2.strip():
-            # A single block: split a huge paragraph at a sentence end and
-            # glue the two translations back into one paragraph.
-            halves = split_paragraph_in_two(source_text)
-            if halves:
-                (part1, part2), rejoin = halves, join_paragraph_halves
-            else:
-                logger.warning("Chunk is a single FB2 block and cannot be split; keeping its translation")
-                do_split = False
+        split = _split_halves(source_text, style)
+        if split is None:
+            do_split = False
+        else:
+            (part1, part2), rejoin = split
     if do_split:
         if _llm_call_count[0] >= MAX_LLM_CALLS_PER_CHUNK:
             logger.warning(f"LLM call cap ({MAX_LLM_CALLS_PER_CHUNK}) reached before split, stopping recursion")
@@ -2435,6 +2550,18 @@ def num_tokens_in_string(input_str: str, encoding_name: str = "cl100k_base") -> 
 # Translation Report
 # =============================================================================
 
+def _print_statistics_block(source_len: int, target_len: int) -> None:
+    """The "--- Statistics ---" block of both pipelines (no output when both
+    lengths are 0, i.e. nothing was translated)."""
+    print("\n--- Statistics ---")
+    print(f"Source: {source_len:,} chars")
+    print(f"Target: {target_len:,} chars")
+    if source_len > 0:
+        diff = (target_len - source_len) / source_len * 100
+        print(f"Length diff: {diff:+.1f}%")
+    print("------------------\n")
+
+
 def print_translation_report(
     source_len: int = 0,
     target_len: int = 0,
@@ -2457,13 +2584,7 @@ def print_translation_report(
         output_path: Path to the final output file, if known.
     """
     if source_len or target_len:
-        print("\n--- Statistics ---")
-        print(f"Source: {source_len:,} chars")
-        print(f"Target: {target_len:,} chars")
-        if source_len > 0:
-            diff = (target_len - source_len) / source_len * 100
-            print(f"Length diff: {diff:+.1f}%")
-        print("------------------\n")
+        _print_statistics_block(source_len, target_len)
 
     metrics.print_report()
 
