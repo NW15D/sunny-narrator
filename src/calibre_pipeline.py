@@ -51,7 +51,8 @@ from src.utils import _pipeline  # noqa: F401  (tests monkeypatch cp._pipeline.e
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from src.stage_pipeline import StageSequencer, chunk_slot, COMMITTED
-from src.checkpoint_manager import CheckpointManager, compute_fingerprint
+from src.checkpoint_manager import (CheckpointManager, compute_fingerprint,
+                                    fp_params as _fp_params, dict_sha256_for)
 from src import lexicon, markdown_utils
 from src.config import default_country
 from src.markdown_utils import sanitize_surrogates
@@ -1014,6 +1015,60 @@ def _restore_markdown_footnotes(text: str, footnotes: list[str]) -> str:
     return text
 
 
+def _default_max_chunk_size() -> int:
+    """MAX_LEN_CHUNK from config, else 6000 (the same fallback translate_chunks
+    used inline). Shared so the dump fingerprint can be built before Step 3."""
+    try:
+        from src.config import Config
+        return Config().max_len_chunk
+    except Exception as e:
+        logger.warning(f"Failed to get MAX_LEN_CHUNK from config, using default 6000: {e}")
+        return 6000
+
+
+def _resume_fp_params(*, max_chunk_size: int, source_lang: str, target_lang: str,
+                      country: str, fast_mode: bool, style: str, dict_only: bool,
+                      book_path: Optional[str], dict_file: Optional[str]) -> dict:
+    """The fingerprint parameters both resume mechanisms share (issue #274).
+
+    The chunk checkpoint digest and the translated-Markdown dump digest are
+    built from this one dict: the chunking/target keys, the four keys of
+    checkpoint_manager.fp_params (dictionary content, both models, the prompt
+    templates). Callers add the dict_only key themselves (its C1 rule lives in
+    the call site) and pass `chunks` or `()` to compute_fingerprint.
+
+    The dictionary path is resolved the way VocabularyManager resolves it:
+    explicit dict_file > config.dictionary > next to the book, <book>_<lang>.dic.
+    """
+    resolved = dict_file or getattr(config, 'dictionary', None)
+    if not resolved and book_path:
+        # VocabularyManager.__init__ resolves a missing dict_file the same way:
+        # next to the book, <book_name>.dic (this branch has no language marker
+        # in that name).
+        resolved = os.path.join(os.path.dirname(book_path),
+                                f"{os.path.splitext(os.path.basename(book_path))[0]}.dic")
+    params = {
+        'max_chunk_size': max_chunk_size,
+        'source_lang': source_lang,
+        'target_lang': target_lang,
+        'country': country,
+        'fast_mode': fast_mode,
+        'style': style,
+    }
+    params.update(_fp_params(
+        dict_file_resolved=resolved,
+        config=config,
+        max_chunk_size=max_chunk_size,
+        source_lang=source_lang,
+        target_lang=target_lang,
+        country=country,
+        fast_mode=fast_mode,
+        style=style,
+        dict_only=dict_only,
+    ))
+    return params
+
+
 def translate_chunks(
     markdown_text: str,
     max_chunk_size: int = 6000,
@@ -1128,16 +1183,17 @@ def translate_chunks(
     # boundaries it never belonged to — see compute_fingerprint.
     fingerprint = compute_fingerprint(
         chunks,
-        max_chunk_size=max_chunk_size,
-        source_lang=source_lang,
-        target_lang=target_lang,
-        # Everything that changes the prompts has to change the digest too, or
-        # a run under different conditions silently resumes onto the chunks of
-        # another mode (port c169697, DEF-C3: country and fast_mode were the
-        # holes; style is cheap to include for the day it is passed through).
-        country=country,
-        fast_mode=fast_mode,
-        style=style,
+        **_resume_fp_params(
+            max_chunk_size=max_chunk_size,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            country=country,
+            fast_mode=fast_mode,
+            style=style,
+            dict_only=False,
+            book_path=book_path,
+            dict_file=dict_file,
+        ),
     )
     session_terms = []  # dictionary entries found by an interrupted run
     if checkpoint_mgr is not None:
@@ -2218,6 +2274,7 @@ def _dump_translation(
     metadata: dict,
     stats: 'TranslationStats',
     input_identity: Optional[dict] = None,
+    resume_fingerprint: Optional[str] = None,
 ) -> None:
     """Persist a finished translation to disk before build_output runs.
 
@@ -2234,6 +2291,10 @@ def _dump_translation(
         # What this translation was made from: the reuse path compares
         # size+sha256 before skipping steps 1-3 (port c169697, DEF-C4).
         'input': input_identity,
+        # Issue #274: the mode/dictionary/model/prompts digest the dump was
+        # produced under. A dump without it cannot be proven to match this
+        # run's configuration and is not reused.
+        'fingerprint': resume_fingerprint,
         'translation_stats': {
             'total_source_len': stats.total_source_len,
             'total_target_len': stats.total_target_len,
@@ -2303,7 +2364,8 @@ def run_pipeline(
     checkpoint_file: Optional[str] = None,
     fresh: bool = False,
     dict_file: Optional[str] = None,
-    stats_out: Optional['TranslationStats'] = None
+    stats_out: Optional['TranslationStats'] = None,
+    reuse_dump: bool = False
 ) -> str:
     """
     Run the complete Calibre pipeline: convert -> translate -> build output -> validate.
@@ -2343,6 +2405,11 @@ def run_pipeline(
 
     # dict_file precedence: explicit argument > DICTIONARY env/config
     dict_file = dict_file or getattr(config, 'dictionary', None)
+
+    # MAX_LEN_CHUNK from config when the caller did not pick a chunk size.
+    # Resolved before the dump check: this run's fingerprint needs it.
+    if max_chunk_size is None:
+        max_chunk_size = _default_max_chunk_size()
 
     # Validate input/output format scope: Calibre pipeline is for
     # DOCX/EPUB/PDF only. FB2 stays with the classic pipeline (direct XML
@@ -2387,6 +2454,18 @@ def run_pipeline(
     translated_md = None
     metadata = None
     input_identity = _input_identity(input_path)
+    # Issue #274: the dump is the second resume mechanism and is held to the
+    # same strictness as the chunk checkpoint. Its digest is the chunk-
+    # independent form of the same schema (empty chunk list + the shared
+    # params), so one builder feeds both.
+    dump_fp = compute_fingerprint(
+        (),
+        **_resume_fp_params(
+            max_chunk_size=max_chunk_size, source_lang=source_lang,
+            target_lang=target_lang, country=country, fast_mode=fast_mode,
+            style='text', dict_only=False, book_path=input_path,
+            dict_file=dict_file),
+    )
     if not fresh and os.path.exists(translated_dump_path) and os.path.exists(meta_dump_path):
         try:
             if os.path.getmtime(translated_dump_path) >= os.path.getmtime(input_path):
@@ -2405,18 +2484,39 @@ def run_pipeline(
                     translated_md = None
                     metadata = None
                 else:
-                    metadata = dump_payload.get('metadata', {}) or {}
-                    dumped_stats = dump_payload.get('translation_stats') or {}
-                    if stats_out is not None:
-                        stats_out.total_source_len = dumped_stats.get('total_source_len', 0)
-                        stats_out.total_target_len = dumped_stats.get('total_target_len', 0)
-                        stats_out.total_chunks = dumped_stats.get('total_chunks', 0)
-                        stats_out.failed_chunks = dumped_stats.get('failed_chunks', 0)
-                    logger.info(
-                        f"Steps 1-3 skipped: reusing translated Markdown from "
-                        f"{translated_dump_path} (same input size+sha256). "
-                        f"Pass fresh=True (--fresh) to force a full re-translation."
-                    )
+                    saved_fp = dump_payload.get('fingerprint')
+                    fp_match = (saved_fp == dump_fp)
+                    if not fp_match and not reuse_dump:
+                        # Issue #274: the input is the same file, but the run
+                        # is configured differently (fast mode, another .dic,
+                        # another model, edited prompts). A legacy dump without
+                        # a 'fingerprint' cannot be proven either.
+                        logger.warning(
+                            f"Dump {translated_dump_path} does not match the config "
+                            f"fingerprint (mode/dictionary/model/prompts changed); "
+                            f"full re-translation. --reuse-dump forces reuse."
+                        )
+                        translated_md = None
+                        metadata = None
+                    else:
+                        if not fp_match:
+                            logger.warning(
+                                f"--reuse-dump: reusing {translated_dump_path} despite a "
+                                f"config-fingerprint mismatch (mode/dictionary/model/prompts changed)"
+                            )
+                        metadata = dump_payload.get('metadata', {}) or {}
+                        dumped_stats = dump_payload.get('translation_stats') or {}
+                        if stats_out is not None:
+                            stats_out.total_source_len = dumped_stats.get('total_source_len', 0)
+                            stats_out.total_target_len = dumped_stats.get('total_target_len', 0)
+                            stats_out.total_chunks = dumped_stats.get('total_chunks', 0)
+                            stats_out.failed_chunks = dumped_stats.get('failed_chunks', 0)
+                        logger.info(
+                            f"Steps 1-3 skipped: reusing translated Markdown from "
+                            f"{translated_dump_path} (same input size+sha256, "
+                            f"config fingerprint matches). "
+                            f"Pass fresh=True (--fresh) to force a full re-translation."
+                        )
             else:
                 logger.info(
                     f"Translated dump {translated_dump_path} is older than "
@@ -2458,21 +2558,7 @@ def run_pipeline(
         # Step 3: Translate
         logger.info("Step 3/5: Translating...")
 
-        # Use MAX_LEN_CHUNK from config if max_chunk_size not specified.
-        # NOTE: local var is named `cfg`, not `config` — assigning to
-        # `config` here would make it a function-local name for the *whole*
-        # function (Python scoping), shadowing the module-level `config`
-        # used above (lang_code_map) and below (build_output/translate_chunks
-        # indirectly), which would raise UnboundLocalError.
-        if max_chunk_size is None:
-            try:
-                from src.config import Config
-                cfg = Config()
-                max_chunk_size = cfg.max_len_chunk
-                logger.info(f"Using MAX_LEN_CHUNK from config: {max_chunk_size}")
-            except Exception as e:
-                logger.warning(f"Failed to get MAX_LEN_CHUNK from config, using default 6000: {e}")
-                max_chunk_size = 6000
+        # max_chunk_size was resolved above (before the dump check, #274).
 
         # Inline Calibre footnote references first: `^[\[8\]](#calibre_link-26)^`
         # is one inline construct, and the translation LLM drops it whole —
@@ -2521,7 +2607,8 @@ def run_pipeline(
         # output file — see _dump_translation's docstring.
         try:
             _dump_translation(translated_dump_path, meta_dump_path, translated_md,
-                             metadata, translate_stats, input_identity)
+                             metadata, translate_stats, input_identity,
+                             resume_fingerprint=dump_fp)
         except Exception as e:
             logger.warning(f"Failed to write translated-Markdown dump (non-fatal): {e}")
 

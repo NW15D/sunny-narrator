@@ -76,6 +76,46 @@ def test_changed_target_language_changes_the_digest():
     assert compute_fingerprint(CHUNKS, **other) != compute_fingerprint(CHUNKS, **PARAMS)
 
 
+# --- issue #274: the four new keys -------------------------------------
+
+@pytest.mark.parametrize("key,other_value", [
+    ("dict_sha256", "0" * 64),
+    ("model_translate", "other-provider/translate-model"),
+    ("model_proofread", "other-provider/proofread-model"),
+    ("prompts_sha256", "1" * 64),
+])
+def test_each_resume_key_changes_the_digest(key, other_value):
+    """Every parameter issue #274 adds to the resume digest must, on its own,
+    produce a different digest (the checkpoint and the dump compare it)."""
+    base = dict(PARAMS, dict_sha256="a" * 64, model_translate="m1",
+                model_proofread="m2", prompts_sha256="b" * 64)
+    changed = dict(base)
+    changed[key] = other_value
+    assert compute_fingerprint(CHUNKS, **base) != compute_fingerprint(CHUNKS, **changed)
+
+
+def test_resume_keys_are_sorted_and_stable():
+    """The digest format is unchanged: keys are sorted, so two dicts with the
+    same values in a different insertion order hash identically."""
+    a = compute_fingerprint(CHUNKS, max_chunk_size=6000, dict_sha256="d",
+                            model_translate="m1", model_proofread="m2",
+                            prompts_sha256="p")
+    b = compute_fingerprint(CHUNKS, prompts_sha256="p", model_proofread="m2",
+                            model_translate="m1", dict_sha256="d", max_chunk_size=6000)
+    assert a == b
+
+
+def test_empty_chunk_list_form_is_stable():
+    """The dump records compute_fingerprint((), **params): the same params
+    with no chunks must hash identically twice and differ from chunks form."""
+    params = dict(PARAMS, dict_sha256="a" * 64, model_translate="m1",
+                  model_proofread="m2", prompts_sha256="b" * 64)
+    dump_a = compute_fingerprint((), **params)
+    dump_b = compute_fingerprint([], **params)
+    assert dump_a == dump_b
+    assert dump_a != compute_fingerprint(CHUNKS, **params)
+
+
 def test_accepts_a_generator():
     assert compute_fingerprint(c for c in CHUNKS) == compute_fingerprint(CHUNKS)
 
