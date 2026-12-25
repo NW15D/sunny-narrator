@@ -6,7 +6,6 @@ Used by fb2_handler, epub_handler, txt_handler.
 """
 
 import base64
-import binascii
 import re
 from bs4 import BeautifulSoup
 from lxml import etree
@@ -15,7 +14,6 @@ from typing import Dict, Any, Optional, Tuple
 IMAGE_EXTENSIONS = {'image/jpeg': '.jpg', 'image/png': '.png', 'image/gif': '.gif',
                     'image/webp': '.webp', 'image/svg+xml': '.svg'}
 
-_FB2_NS = 'http://www.gribuser.ru/xml/fictionbook/2.0'
 _XLINK_NS = 'http://www.w3.org/1999/xlink'
 _FB2_CLOSE = '</FictionBook>'
 _XML_DECL_RE = re.compile(r'^\s*<\?xml[^>]*\?>', re.S)
@@ -53,7 +51,7 @@ def sniff_image_type(data: bytes, declared: str = '') -> Optional[str]:
 def sniff_base64_image_type(b64: str, default: str = 'image/png') -> str:
     try:
         head = base64.b64decode(re.sub(r'\s+', '', b64)[:64])
-    except (binascii.Error, ValueError):
+    except ValueError:
         return default
     return sniff_image_type(head) or default
 
@@ -63,8 +61,17 @@ def get_safe_xml_parser():
 
     Disables external entity resolution, network access, and DTD validation
     to prevent XXE attacks from malicious EPUB/FB2 files.
+
+    recover=True softens broken markup, but it is not the full tolerance bs4
+    had: fromstring can still return None (no surviving root), which
+    _parse_header reports and the writers answer by leaving the header alone.
+    remove_blank_text stays at lxml's default (OFF): libxml2's blank-text rule
+    also drops a whitespace-only text node that is significant in mixed
+    content, so `<emphasis>Hello</emphasis> <emphasis>world</emphasis>` came
+    back as "Helloworld" (issue #205 review, Blocker 1). The glued inserts the
+    writer wants (`<lang>ru</lang><src-lang>en</src-lang>`) are made by putting
+    the new node right after its anchor instead.
     """
-    from lxml import etree
     return etree.XMLParser(
         resolve_entities=False,
         no_network=True,
@@ -152,15 +159,7 @@ def extract_metadata(header: str) -> Dict[str, Any]:
     if cover_tag:
         cover_image = cover_tag.find('image')
         if cover_image:
-            # FB2 files in the wild predominantly declare the xlink namespace
-            # with the "l" prefix (xmlns:l=...); some tools use "xlink:" or
-            # omit the prefix. Check all conventions so real-world files parse.
-            metadata['cover-image'] = (
-                cover_image.get('l:href')
-                or cover_image.get('xlink:href')
-                or cover_image.get('href')
-                or ''
-            )
+            metadata['cover-image'] = _image_href(cover_image)
     
     return metadata
 
@@ -171,6 +170,14 @@ def _local(tag) -> str:
     return tag.split('}')[-1] if isinstance(tag, str) else ''
 
 
+def _image_href(image_tag):
+    """href of an <image> across the namespace-prefix conventions seen in
+    real FB2 files and across this codebase's writers (l:href is dominant;
+    some tools use "xlink:" or omit the prefix)."""
+    return (image_tag.get('l:href') or image_tag.get('xlink:href')
+            or image_tag.get('href') or '')
+
+
 def _child(parent, name: str):
     """Direct child by local name (bs4's find(name, recursive=False))."""
     return next((el for el in parent if _local(el.tag) == name), None)
@@ -179,22 +186,6 @@ def _child(parent, name: str):
 def _descendant(parent, name: str):
     """Any descendant by local name (bs4's find(name))."""
     return next((el for el in parent.iter() if _local(el.tag) == name), None)
-
-
-def _header_parser():
-    # Same hardening as get_safe_xml_parser(); recover=True softens broken
-    # markup, but it is not the full tolerance bs4 had: fromstring can still
-    # return None (no surviving root), which _parse_header reports and the
-    # writers answer by leaving the header alone. remove_blank_text is
-    # explicitly OFF: libxml2's blank-text rule
-    # also drops a whitespace-only text node that is significant in mixed
-    # content, so `<emphasis>Hello</emphasis> <emphasis>world</emphasis>`
-    # came back as "Helloworld" (issue #205 review, Blocker 1). The glued
-    # inserts the writer wants (`<lang>ru</lang><src-lang>en</src-lang>`) are
-    # made by putting the new node right after its anchor instead.
-    return etree.XMLParser(resolve_entities=False, no_network=True,
-                           dtd_validation=False, huge_tree=True,
-                           recover=True, remove_blank_text=False)
 
 
 def _load_header(header: str):
@@ -238,14 +229,14 @@ def _parse_header(header: str, want_xlink: bool = False):
     the header unchanged, the way the old bs4 round-trip did (issue #205
     review, Blocker 1)."""
     document, had_closer, had_root = _load_header(header)
-    root = etree.fromstring(document.encode('utf-8'), _header_parser())
+    root = etree.fromstring(document.encode('utf-8'), get_safe_xml_parser())
     if root is None:
         return None
     if want_xlink and 'l' not in root.nsmap:
         first_tag = _FIRST_TAG_RE.search(document)
         opened = (document[:first_tag.end()]
                   + ' xmlns:l="%s"' % _XLINK_NS + document[first_tag.end():])
-        root = etree.fromstring(opened.encode('utf-8'), _header_parser())
+        root = etree.fromstring(opened.encode('utf-8'), get_safe_xml_parser())
         if root is None:
             return None
     fb2_ns = root.nsmap.get(None)
@@ -281,7 +272,7 @@ def _insert_before(anchor, node):
     return node
 
 
-def _dump_header(root, had_closer: bool, had_root: bool = True) -> str:
+def _dump_header(root, had_closer: bool, had_root: bool) -> str:
     """Serialise back into the header contract: the XML declaration first, and
     no </FictionBook> when the header did not carry one (parse_xml keeps the
     closer in the footer).
@@ -417,14 +408,7 @@ def get_cover_image(header: str, footer: str) -> Tuple[str, str]:
     if not image_tag:
         return None, None
     
-    # Check all namespace-prefix conventions seen in real FB2 files and
-    # across this codebase's writers (l:href is the dominant convention).
-    image_href = (
-        image_tag.get('l:href')
-        or image_tag.get('xlink:href')
-        or image_tag.get('href')
-        or ''
-    )
+    image_href = _image_href(image_tag)
     if not image_href:
         return None, None
     

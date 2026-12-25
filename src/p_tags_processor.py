@@ -72,17 +72,17 @@ def post_process_p_tags(text: str, *, markdown: bool = False) -> str:
     Returns:
         Processed chunk with valid <p> structure, or the Markdown chunk as is
     """
-    # Handle empty/whitespace-only input
-    if not text or not text.strip():
+    # Handle empty/whitespace-only input (`not text` is subsumed by the
+    # strip check: an empty string has no non-whitespace characters)
+    if not text.strip():
         return text
-    
-    # Check for ANY <p> tags
-    has_open, has_close = _has_p_tags(text)
-    
-    if has_open or has_close:
+
+    # Single scan: counts subsume the presence check (open_count > 0 iff
+    # has_open), so _has_p_tags would just repeat this work
+    open_count, close_count = _count_p_tags(text)
+
+    if open_count or close_count:
         # Section A: Validate balance
-        open_count, close_count = _count_p_tags(text)
-        
         if open_count != close_count:
             # Auto-balance: add missing tags
             if open_count > close_count:
