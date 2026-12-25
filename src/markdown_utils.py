@@ -128,6 +128,75 @@ def is_divider(line: str) -> bool:
 
 
 
+_LIST_ITEM_RE = re.compile(r'^[-*+]\s')
+_ORDERED_ITEM_RE = re.compile(r'^\d+\.\s')
+_HEADING_RE = re.compile(r'^#{1,6}\s')
+# A paragraph that opens with a number marker ('1. Text' / '2) Text'), the
+# shape pandoc turns into an <ol><li> when it is really prose (issue #281).
+_PARA_NUMBER_RE = re.compile(r'^(\d{1,9})([.)])(\s)')
+
+
+def escape_paragraph_numbers(text: str) -> tuple:
+    """Escape the number marker of a solitary numbered paragraph (issue #281).
+
+    A translated paragraph whose text begins with '1. ' reaches pandoc as
+    Markdown ordered-list syntax, and the book loses the paragraph into an
+    ``<ol><li>``. A leading number is a list only when it belongs to a run of
+    two or more adjacent numbered lines (an authored ordered list); a number
+    that stands alone is prose, and its separator is backslash-escaped
+    ('1. Text' -> '1\\. Text') so pandoc keeps it as text.
+
+    The run check is made on the original lines, before any escaping, so the
+    decision never depends on the order of the scan. Lines inside fenced code
+    blocks are left untouched. Already escaped markers do not match (the
+    backslash is not a separator), so the function is idempotent.
+
+    Returns the new text and the number of markers escaped.
+    """
+    lines = (text or '').split('\n')
+    result: List[str] = list(lines)
+    in_fence = False
+    escaped = 0
+    i = 0
+    while i < len(lines):
+        if lines[i].lstrip().startswith('```'):
+            in_fence = not in_fence
+            i += 1
+            continue
+        if in_fence or not _PARA_NUMBER_RE.match(lines[i]):
+            i += 1
+            continue
+        j = i
+        while j + 1 < len(lines) and _PARA_NUMBER_RE.match(lines[j + 1]):
+            j += 1
+        if j == i:                       # a solitary numbered line: prose
+            result[i] = _PARA_NUMBER_RE.sub(r'\1\\\2\3', lines[i], count=1)
+            escaped += 1
+        i = j + 1
+    return '\n'.join(result), escaped
+
+
+# Prompt-label echo (issue #281): the labels a coverage/term rewrite can echo
+# back in front of a paragraph ("Source:", "Translation:"). Leading only, at
+# most three, so a sentence that mentions the word mid-paragraph keeps every
+# word. In this branch there is no coverage_fix module; the helper lives here.
+_LABEL_PREFIX = r'^\s*(?:(?P<em>[*_]{1,3})\s*)?'
+_LABEL_TAIL = r'(?(em)(?P=em)\s*)?'
+_LABEL_RE = re.compile(_LABEL_PREFIX + r'(?:Source|Translation)\s*:\s*' + _LABEL_TAIL, re.I)
+_LABEL_ROUNDS = 3
+
+
+def strip_prompt_labels(line: str) -> str:
+    """The line without leading "Source:" / "Translation:" prompt labels."""
+    text = line or ''
+    for _ in range(_LABEL_ROUNDS):
+        stripped = _LABEL_RE.sub('', text, count=1)
+        if stripped == text:
+            break
+        text = stripped
+    return text
+
+
 def fence_step(line: str, fence: str) -> tuple:
     """One line of a Markdown scan for fenced code: (the fence now open, whether the
     line is a fence line). A fence is a run of three or more backticks or tildes; it

@@ -1659,7 +1659,26 @@ def build_output(
     # Validate translated markdown is not empty or identical to source
     if not translated_md or not translated_md.strip():
         raise ValueError("Translated markdown is empty or whitespace")
-    
+
+    # Issue #281 build-path cleanups, in this order: the prompt labels
+    # ('Source:', 'Translation:') a rewrite can echo back, stripped only when
+    # the target is not English (an English book may print such a word
+    # itself), and the escape of a solitary numbered paragraph so pandoc keeps
+    # it a <p> instead of an <ol><li>. This branch has no _prepare_build_input,
+    # so the pair sits here at the top of build_output.
+    labels_stripped = 0
+    if lexicon.lang_code(target_lang or config.target_lang) != 'en':
+        lines = translated_md.split('\n')
+        for i, line in enumerate(lines):
+            stripped = markdown_utils.strip_prompt_labels(line)
+            if stripped != line:
+                lines[i] = stripped
+                labels_stripped += 1
+        translated_md = '\n'.join(lines)
+    translated_md, numbers_escaped = markdown_utils.escape_paragraph_numbers(translated_md)
+    logger.info(f"Build: {labels_stripped} label(s) stripped, "
+                f"{numbers_escaped} number marker(s) escaped")
+
     # Untranslated output: mostly Latin letters for a target with its own
     # script (Cyrillic, CJK, Greek, Arabic, ...). Says nothing for a
     # Latin-script target such as Turkish or French, so it is skipped there.

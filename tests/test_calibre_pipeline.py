@@ -710,3 +710,58 @@ def test_translate_chunks_uses_book_dictionary(tmp_path, monkeypatch):
     call_kwargs = mock_execute.call_args[1]
     assert call_kwargs['vocab_dict'] == {"dragon": "дракон", "knight": "рыцарь"}
     assert [e.source for e in call_kwargs['vocab_entries']] == ["dragon", "knight"]
+
+
+# --- issue #281: build-path label strip + number-marker escape ---------------
+# Adapted: this branch has no _prepare_build_input, the pair sits at the top
+# of build_output. build_output needs Calibre, so the guard is driven through
+# a stubbed check_calibre_installed and a captured pandoc call.
+
+def _captured_build_input(monkeypatch, text, target_lang):
+    """Run build_output up to the pandoc conversion step and return the
+    markdown that reaches it."""
+    import src.calibre_pipeline as cp
+    seen = {}
+
+    class _Stop(Exception):
+        pass
+
+    def fake_md_to_html(markdown_text, html_path, **kwargs):
+        seen['md'] = markdown_text
+        raise _Stop()
+
+    monkeypatch.setattr(cp, 'check_calibre_installed', lambda: True)
+    monkeypatch.setattr(cp, '_markdown_to_html_file', fake_md_to_html)
+    monkeypatch.setattr(cp, '_wrap_html_document', lambda *a, **kw: None)
+    try:
+        cp.build_output(text, 'epub', {'title': 'T'}, output_path='/tmp/x.epub',
+                        target_lang=target_lang)
+    except _Stop:
+        pass
+    except Exception:
+        pass
+    return seen.get('md')
+
+
+def test_build_output_strips_prompt_labels_for_non_en_target(monkeypatch):
+    text = ('Глава первая.\n\nTranslation: Кот спал на окне.\n\n'
+            'Source: The cat slept on the window.\n\nДальше по книге.')
+    out = _captured_build_input(monkeypatch, text, 'ru')
+    assert out is not None
+    assert 'Translation:' not in out
+    assert 'Source:' not in out
+    assert 'Кот спал на окне.' in out
+
+
+def test_build_output_escapes_a_single_numbered_paragraph(monkeypatch):
+    text = 'Пролог.\n\n1. Кот спал.\n\nЭпилог.'
+    out = _captured_build_input(monkeypatch, text, 'ru')
+    assert '1\\. Кот спал.' in out, out
+    assert '1. Кот спал.' not in out
+
+
+def test_build_output_leaves_an_ordered_list_alone(monkeypatch):
+    text = '1. Первый пункт.\n2. Второй пункт.'
+    out = _captured_build_input(monkeypatch, text, 'ru')
+    assert '1. Первый пункт.\n2. Второй пункт.' in out
+    assert '1\\. Первый пункт.' not in out
