@@ -97,6 +97,40 @@ def test_hy_mt3_branch_native_glossary_and_full_language_names():
     assert u._hy_mt3_lang("zh") == "Chinese (Simplified)"
 
 
+def test_hy_mt3_initial_translation_prompt_is_native(monkeypatch):
+    """#204 follow-up: a served Hy-MT3 alias (not only MODEL_TRANSLATE=Hunyuan)
+    reaches user_hunyuan with the rewritten reference wording, the native
+    `X translates to Y` glossary and full language names. The generic branch
+    keeps `source = target`."""
+    import src.utils as u
+    seen = []
+
+    def fake_complete(**kw):
+        seen.append(kw['user_prompt'])
+        return "Джайны прошли.", 1
+
+    monkeypatch.setattr(u.llm_service, 'complete', fake_complete)
+    pipeline = u.TranslationPipeline()
+    ctx = u.TranslationContext(source_text="Jain walked", source_lang="en",
+                               target_lang="ru", country="Россия",
+                               vocab_dict={"Jain": "Джайны"})
+    for model in ("hy-mt3-30b-a3b", "Hunyuan"):
+        monkeypatch.setattr(u.config, 'model_translate', model)
+        seen.clear()
+        pipeline.initial_translation(ctx)
+        prompt = seen[0]
+        assert "Reference the following translations:" in prompt, model
+        assert "Jain translates to Джайны" in prompt, model
+        assert "Jain = Джайны" not in prompt, model
+        assert "into Russian" in prompt, model
+    # a generalist model keeps the generic branch untouched
+    monkeypatch.setattr(u.config, 'model_translate', "Gemma4-26B")
+    seen.clear()
+    pipeline.initial_translation(ctx)
+    assert "Reference the following translations:" not in seen[0]
+    assert "Jain = Джайны" in seen[0] and "translates to Джайны" not in seen[0]
+
+
 def test_hy_mt3_synopsis_prompt_is_native(monkeypatch):
     """#204 follow-up: the SYNOPSIS stage runs on the translate slot too, so a
     Hy-MT model gets the same native contract there: the glossary as
