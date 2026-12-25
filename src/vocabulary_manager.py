@@ -18,6 +18,7 @@ Workflow:
 
 import csv
 import io
+import json
 import os
 import re
 import tempfile
@@ -252,6 +253,33 @@ def apply_dictionary_candidates(dict_file: str, candidates: List[Dict[str, str]]
         os.unlink(tmp_path)
         raise
     return updated, len(appended)
+
+
+def parse_candidate_json(text: str) -> list:
+    """Parse the JSON form of an LLM candidate answer into a list of terms.
+
+    The extractor answers either with a bare JSON array of objects or with an
+    object of the {"terms": [...]} shape (the wire form of the vocabulary
+    prompt). The strategy is the one _parse_and_append_chunk used: the first
+    JSON array of objects found in the text, else the first {"terms": [...]}
+    object. Anything unparsable yields an empty list, so the caller can fall
+    back to the markdown/plain-text strategies.
+    """
+    terms = []
+    try:
+        json_array_match = re.search(r'\[\s*\{.*?\}\s*\]', text, re.DOTALL)
+        if json_array_match:
+            terms = json.loads(json_array_match.group(0))
+            if not isinstance(terms, list):
+                terms = []
+        else:
+            json_obj_match = re.search(r'\{\s*"terms"\s*:\s*\[.*?\]\s*\}', text, re.DOTALL)
+            if json_obj_match:
+                obj = json.loads(json_obj_match.group(0))
+                terms = obj.get('terms', []) if isinstance(obj, dict) else []
+    except (json.JSONDecodeError, ValueError) as e:
+        logger.debug(f"JSON parsing failed: {e}")
+    return terms
 
 
 class DictionaryCreatedSignal(Exception):
@@ -515,30 +543,11 @@ class VocabularyManager:
         Returns:
             Number of entries parsed and written
         """
-        import json
-        
         parsed = 0
         terms = []
-        
+
         # Strategy 1: Try to find and parse JSON array or object
-        try:
-            # Look for JSON array first
-            json_array_match = re.search(r'\[\s*\{.*?\}\s*\]', vocab_translated, re.DOTALL)
-            if json_array_match:
-                json_str = json_array_match.group(0)
-                terms = json.loads(json_str)
-                if not isinstance(terms, list):
-                    terms = []
-            else:
-                # Look for JSON object with terms array
-                json_obj_match = re.search(r'\{\s*"terms"\s*:\s*\[.*?\]\s*\}', vocab_translated, re.DOTALL)
-                if json_obj_match:
-                    json_str = json_obj_match.group(0)
-                    obj = json.loads(json_str)
-                    terms = obj.get('terms', []) if isinstance(obj, dict) else []
-        except (json.JSONDecodeError, ValueError) as e:
-            logger.debug(f"JSON parsing failed for chunk {chunk_num}: {e}")
-            pass
+        terms = parse_candidate_json(vocab_translated)
         
         # Strategy 2: If no JSON found, try to extract structured data from markdown/table format
         if not terms:
@@ -829,6 +838,15 @@ class VocabularyManager:
                 candidates = [c for c in candidates
                               if not (c.get('category') == 'TERM' and c['source'] in known)]
         accepted = self._merge_candidates(candidates)
+        # DICT_AUTO_SAVE has nothing to write into without a .dic: the
+        # candidates still reach the prompt and the substitution from memory,
+        # but the user must be told the file is not growing.
+        if accepted and config.dict_auto_save and not os.path.exists(self.dict_file):
+            logger.warning(
+                f"Dictionary: {len(accepted)} candidate(s) accepted, but {self.dict_file} "
+                f"does not exist, so nothing is written to the .dic. Create the dictionary "
+                f"(e.g. app.py --build-dict) to keep them."
+            )
         if accepted and config.dict_auto_save and os.path.exists(self.dict_file):
             updated, added = apply_dictionary_candidates(self.dict_file, accepted, self.source_lang)
             if updated or added:
