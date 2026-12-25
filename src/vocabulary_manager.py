@@ -24,6 +24,7 @@ import re
 import tempfile
 import logging
 import fcntl
+import threading
 from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass
 from pathlib import Path
@@ -371,6 +372,10 @@ class VocabularyManager:
         self.session_candidates: List[Dict[str, str]] = []
         # CandidateMatcher over self.vocab, built on first use, reset by load()
         self._matcher: Optional[CandidateMatcher] = None
+        # Issue #202 port (DEF-C2): guards everything two parallel chunk
+        # workers touch at once — the vocabulary dict, the matched-terms cache
+        # and session_candidates. An RLock: the record/merge helpers nest.
+        self._lock = threading.RLock()
         
     def initialize(self, source_text: Optional[str] = None) -> Dict[str, VocabEntry]:
         """
@@ -881,34 +886,35 @@ class VocabularyManager:
     def _merge_candidates(self, candidates: List[Dict[str, str]]) -> List[Dict[str, str]]:
         """Apply the candidates to self.vocab by the rules of
         apply_dictionary_candidates; return the ones that changed it."""
-        if self._matcher is None:
-            self._matcher = CandidateMatcher(self.source_lang)
-            for key, entry in self.vocab.items():
-                self._matcher.add(entry.source, entry.target, key)
+        with self._lock:
+            if self._matcher is None:
+                self._matcher = CandidateMatcher(self.source_lang)
+                for key, entry in self.vocab.items():
+                    self._matcher.add(entry.source, entry.target, key)
 
-        def add(cand):
-            key = cand['source'].replace(' ', '_').lower()
-            self.vocab[key] = VocabEntry(source=cand['source'], target=cand['target'],
-                                         category=cand.get('category', 'PERSON'),
-                                         gender=cand.get('gender', ''))
-            return key
+            def add(cand):
+                key = cand['source'].replace(' ', '_').lower()
+                self.vocab[key] = VocabEntry(source=cand['source'], target=cand['target'],
+                                             category=cand.get('category', 'PERSON'),
+                                             gender=cand.get('gender', ''))
+                return key
 
-        def set_gender(key, gender):
-            entry = self.vocab.get(key)
-            if entry is None or entry.gender:
-                return False
-            entry.gender = gender
-            if entry.category in _PROMOTED_TO_PERSON:
-                entry.category = 'PERSON'
-            return True
+            def set_gender(key, gender):
+                entry = self.vocab.get(key)
+                if entry is None or entry.gender:
+                    return False
+                entry.gender = gender
+                if entry.category in _PROMOTED_TO_PERSON:
+                    entry.category = 'PERSON'
+                return True
 
-        added, updated = _merge_into(self._matcher, candidates, add, set_gender)
-        accepted = added + updated
-        if accepted:
-            self.session_candidates.extend(accepted)
-            self.matched_terms_cache.clear()
-            self._extract_characters()
-        return accepted
+            added, updated = _merge_into(self._matcher, candidates, add, set_gender)
+            accepted = added + updated
+            if accepted:
+                self.session_candidates.extend(accepted)
+                self.matched_terms_cache.clear()
+                self._extract_characters()
+            return accepted
 
     def get_vocab_for_chunk(self, chunk_text: str, s_idx: int, c_idx: int) -> List[VocabEntry]:
         """
@@ -928,14 +934,20 @@ class VocabularyManager:
             List of matched VocabEntry objects
         """
         cache_key = (s_idx, c_idx)
-        
-        if cache_key in self.matched_terms_cache:
-            matched_keys = self.matched_terms_cache[cache_key]
-            return [self.vocab[k] for k in matched_keys if k in self.vocab]
-        
-        key_by_source = {(entry.source or key.replace('_', ' ')): key for key, entry in self.vocab.items()}
 
-        if not config.ner_opt or not ner_module:
+        # DEF-C2: another worker thread may be merging its candidates into
+        # self.vocab right now. Take a consistent snapshot of the vocabulary
+        # and the cache under the lock, run the (potentially slow) matching
+        # outside it, then publish the result under the lock again.
+        with self._lock:
+            if cache_key in self.matched_terms_cache:
+                matched_keys = self.matched_terms_cache[cache_key]
+                return [self.vocab[k] for k in matched_keys if k in self.vocab]
+
+            key_by_source = {(entry.source or key.replace('_', ' ')): key for key, entry in self.vocab.items()}
+            ner_format = self._vocab_to_ner_format() if (config.ner_opt and ner_module) else None
+
+        if ner_format is None:
             # No spaCy: lexical match only (surface forms + Snowball stems,
             # substring for CJK) — see lexicon.find_terms
             matched = lexicon.find_terms(chunk_text, key_by_source, self.source_lang)
@@ -951,7 +963,7 @@ class VocabularyManager:
                     use_gpu = False
             match_fn = (ner_module.find_matching_words_with_cosine_similarity if use_gpu
                         else ner_module.find_matching_words_with_cosine_similarity_cpu)
-            matched = match_fn(chunk_text, self._vocab_to_ner_format(), self.source_lang)
+            matched = match_fn(chunk_text, ner_format, self.source_lang)
             mode = "GPU" if use_gpu else "CPU"
 
         # Higher-priority entries first (lexicon.term_rank: more words, then
@@ -960,10 +972,11 @@ class VocabularyManager:
         matched = sorted((t for t in matched if t in key_by_source),
                          key=lexicon.term_rank, reverse=True)
         matched_keys = [key_by_source[term] for term in matched]
-        self.matched_terms_cache[cache_key] = matched_keys
 
-        if config.debug:
-            logger.debug(f"Chunk {s_idx}-{c_idx} ({mode}): {len(matched_keys)}/{len(self.vocab)} vocab terms matched")
+        with self._lock:
+            self.matched_terms_cache[cache_key] = matched_keys
+            if config.debug:
+                logger.debug(f"Chunk {s_idx}-{c_idx} ({mode}): {len(matched_keys)}/{len(self.vocab)} vocab terms matched")
 
         return [self.vocab[k] for k in matched_keys]
     
