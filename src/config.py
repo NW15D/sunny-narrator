@@ -38,6 +38,49 @@ LANG_CODE_MAP = {
 }
 
 
+# Issue #284: the closed allow-list of SOURCE_LANG. The source language picks
+# the NER model and every dictionary check built on it; a language without an
+# official spaCy pipeline silently fell back to the multilingual
+# xx_ent_wiki_sm model, whose NER is not covered by any run.
+# SOURCE_LANGUAGES is Tier A: exactly the 23 languages with an official spaCy
+# pipeline. SOURCE_LANG_NO_GO are registry languages that have none (10).
+SOURCE_LANGUAGES = frozenset({
+    'en', 'ru', 'fr', 'de', 'es', 'it', 'pt', 'pl', 'uk', 'ca', 'da', 'fi',
+    'sv', 'nl', 'ro', 'el', 'lt', 'mk', 'sl', 'hr', 'ja', 'zh', 'ko',
+})
+SOURCE_LANG_NO_GO = frozenset({
+    'ar', 'cs', 'he', 'hi', 'hu', 'id', 'ms', 'th', 'tr', 'vi',
+})
+
+
+def validate_source_language(raw: str) -> str:
+    """Validate SOURCE_LANG and return its ISO 639-1 code.
+
+    `raw` may be a language name ('russian') or an ISO code ('ru'); unset or
+    empty means the default English. A code of SOURCE_LANGUAGES (Tier A, the
+    23 languages with an official spaCy pipeline) is returned as is. A registry
+    language without such a pipeline (SOURCE_LANG_NO_GO) raises ValueError
+    saying that NER would fall back to xx_ent_wiki_sm; any other unknown value
+    raises ValueError too. Both messages list the allowed codes. Config() calls
+    this at startup, so the run fails before any LLM call.
+    """
+    lang = (raw or '').strip().lower()
+    if not lang:
+        lang = 'english'
+    code = LANG_CODE_MAP.get(lang, lang)
+    if code in SOURCE_LANGUAGES:
+        return code
+    allowed = ', '.join(sorted(SOURCE_LANGUAGES))
+    if code in SOURCE_LANG_NO_GO:
+        raise ValueError(
+            f"SOURCE_LANG={raw!r} ({code}): no official spaCy pipeline for {code}; "
+            f"NER would fall back to xx_ent_wiki_sm, which is not covered. "
+            f"Allowed SOURCE_LANG languages (23): {allowed}")
+    raise ValueError(
+        f"Unknown SOURCE_LANG={raw!r}: not a supported source language. "
+        f"Allowed SOURCE_LANG languages (23): {allowed}")
+
+
 # COUNTRY default by target language: the prompts say "for readers in
 # {country}", and a fixed "Россия" turned an English->Turkish run into a
 # translation "for readers in Russia". Languages spoken in many countries
@@ -147,6 +190,10 @@ class Config:
         # via --dictionary (see app.py argparse block).
         self.dictionary = os.getenv('DICTIONARY', '') or None
         self.source_lang = os.getenv('SOURCE_LANG', 'english')
+        # Issue #284: fail fast before the nermodel resolution and any network
+        # or LLM path when SOURCE_LANG is not a Tier A language (the value is
+        # kept as the user wrote it; TARGET_LANG is not restricted).
+        validate_source_language(self.source_lang)
         self.target_lang = os.getenv('TARGET_LANG', 'russian')
         
         # Mapping for default nermodel based on source_lang (largest non-transformer models) for dictionary

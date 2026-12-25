@@ -57,9 +57,15 @@ def test_footnotes_chapter_title_is_in_the_target_language(monkeypatch):
 
 
 def test_ner_model_for_a_language_without_a_spacy_pipeline(monkeypatch):
+    # Issue #284: SOURCE_LANG is a closed allow-list, so a language without an
+    # official spaCy pipeline (turkish) is refused by Config() before any
+    # nermodel resolution: NER would silently fall back to the multilingual
+    # xx_ent_wiki_sm model, which is not covered.
+    import pytest
     monkeypatch.setenv("SOURCE_LANG", "turkish")
     monkeypatch.delenv("NERMODEL", raising=False)
-    assert Config().nermodel == "xx_ent_wiki_sm"
+    with pytest.raises(ValueError, match="no official spaCy pipeline"):
+        Config()
     monkeypatch.setenv("SOURCE_LANG", "english")
     assert Config().nermodel == "en_core_web_lg"
     assert ner._normalize_label("PER") == "PERSON"
