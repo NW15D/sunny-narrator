@@ -985,8 +985,10 @@ def main(fresh: bool = False):
             engine.vocab_manager.restore_session_candidates(engine.pending_session_terms)
             print(f"Vocabulary loaded: {len(vocab)} entries")
         except DictionaryCreatedSignal as e:
+            # The dictionary was created for manual review and the book was not
+            # translated: not a success (needs_review).
             print(f"\n📖 {e}")
-            sys.exit(0)
+            sys.exit(4)
 
     # Process chunks if any remain, or content was already loaded from temp file above
     if chunks:
@@ -1289,9 +1291,10 @@ def cli():
                 output_path=output_path,
             )
         except DictionaryCreatedSignal as e:
-            # Same as the classic pipeline: stop so the new .dic can be reviewed
+            # Same as the classic pipeline: the dictionary was created for manual
+            # review, the book was not translated — not a success (needs_review)
             print(f"\n📖 {e}")
-            sys.exit(0)
+            sys.exit(4)
         except Exception as e:
             print(f"\n✗ Pipeline failed: {e}")
             import traceback
