@@ -36,8 +36,10 @@ _UNSPACED_RANGES = (
 _WORD_BEFORE = rf'(?<![^\W{_UNSPACED_RANGES}])'
 _WORD_AFTER = rf'(?![^\W{_UNSPACED_RANGES}])'
 
-_APOSTROPHES = "'’‘ʼ`"
-_APOSTROPHE_TABLE = str.maketrans({c: "'" for c in _APOSTROPHES})
+# The same typographic quotes lexicon normalizes: one definition there, the
+# two names kept here for the patterns below (identical values, #221).
+_APOSTROPHES = lexicon._APOSTROPHE_CHARS
+_APOSTROPHE_TABLE = lexicon._APOSTROPHE_TABLE
 
 
 def _char_pattern(ch: str) -> str:
@@ -119,7 +121,10 @@ def replace_vocab_in_text(source_text: str, vocab_dict: Dict[str, str], xml: boo
         if not source or not target:
             continue
         rank = lexicon.term_rank(source)
-        pattern = _term_pattern(html.escape(source, quote=False) if xml else source, xml)
+        # one escaped key for both the guarded and the unguarded pattern
+        # (lru_cache returns the same compiled object for equal arguments)
+        key = html.escape(source, quote=False) if xml else source
+        pattern = _term_pattern(key, xml)
         for match in pattern.finditer(source_text):
             if any(taken[match.start():match.end()]):
                 continue
