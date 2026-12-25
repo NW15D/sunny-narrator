@@ -215,6 +215,72 @@ def _format_hy_mt3(
                      if source and target)
 
 
+def initial_prompt_arm(style: str = 'text') -> str:
+    """Which INITIAL prompt a chunk of this `style` actually gets: 'hy-native' |
+    'json' | 'xml' | 'text'.
+
+    The single definition of the routing read by `initial_translation`; it has to
+    be read in the ORDER THE STAGE USES. The native Hy-MT arm wins over JSON (it
+    is what #204 was for), JSON wins over `xml` (a JSON_MODE run of the classic
+    pipeline sends the tagged source inside the envelope, as it did before this
+    change), and `xml`/`text` are what a JSON_MODE=false run uses.
+    """
+    if _is_hy_mt_model(config.model_translate) and style != 'xml':
+        return 'hy-native'
+    if config.json_mode:
+        return 'json'
+    return 'xml' if style == 'xml' else 'text'
+
+
+_INITIAL_PROMPT_NOTED: set = set()
+_INITIAL_PROMPT_ARM_SEEN: str = ''
+
+# What a Hy-MT slot in each non-native arm is actually given, and why.
+_INITIAL_PROMPT_REASON = {
+    'json': 'JSON_MODE=true puts the source inside the JSON envelope, and the '
+            'vendor template carries no tag contract to replace it with',
+    'xml': 'style=xml keeps its FB2 tag contract',
+    'text': 'style=text with JSON_MODE=false uses the generic text prompt',
+}
+
+
+def observed_initial_prompt() -> str:
+    """The arm a chunk in THIS process was really translated with, or '' when no
+    chunk was."""
+    return _INITIAL_PROMPT_ARM_SEEN
+
+
+def note_initial_prompt(arm: str) -> None:
+    """Say once per run which INITIAL prompt the book is being translated with.
+
+    Which branch produced the text is the first thing an A/B of models has to
+    know. The arm is named, not inferred — and a Hy-MT model whose prompts did
+    not go native says so at WARNING level, because that is a run the reader may
+    believe is a test of the model's own contract while it is not.
+    """
+    global _INITIAL_PROMPT_ARM_SEEN
+    _INITIAL_PROMPT_ARM_SEEN = arm
+    if arm in _INITIAL_PROMPT_NOTED:
+        return
+    _INITIAL_PROMPT_NOTED.add(arm)
+    hy = _is_hy_mt_model(config.model_translate)
+    if hy and arm != 'hy-native':
+        logger.warning(
+            f"Translate model {config.model_translate!r} is a Hy-MT family model, but "
+            f"INITIAL uses the {arm} prompt, not the native one of issue #204 "
+            f"({_INITIAL_PROMPT_REASON.get(arm, arm)}).")
+    else:
+        logger.info(f"INITIAL prompt: {arm} (translate model "
+                    f"{config.model_translate!r}, JSON_MODE={config.json_mode})")
+
+
+def reset_initial_prompt_notes() -> None:
+    """One note per arm per process (tests and eval arms)."""
+    global _INITIAL_PROMPT_ARM_SEEN
+    _INITIAL_PROMPT_NOTED.clear()
+    _INITIAL_PROMPT_ARM_SEEN = ''
+
+
 def build_synopsis_characters(vocab_entries, translation: str) -> str:
     """
     List the dictionary characters that appear in the translated chunk,
@@ -563,7 +629,11 @@ class LLMService:
         temperature: float = None,  # NEW: override temperature for smart retry
         force_json_mode: bool = False,  # NEW: force JSON mode ignoring config disable
         reasoning_budget: int = None,  # NEW: disable reasoning for vocabulary requests
-        chat_template_kwargs: dict = None  # NEW: additional chat template kwargs
+        chat_template_kwargs: dict = None,  # NEW: additional chat template kwargs
+        # NEW (#204): one call's answer to "does this model read a system turn at
+        # all", overriding S_PROMT_* for the stage that asks. None = the config
+        # flag, which stays the only decision for every other call.
+        sys_not_promt: bool = None
     ) -> tuple:
         """
         Execute LLM completion with role-appropriate client.
@@ -610,8 +680,12 @@ class LLMService:
         # Models that DON'T support system prompts: Gemma 2, Gemma 3
         # Config flags: config.sys_not_promt_translate / config.sys_not_promt_proofread
         use_sys_not_promt = False
-        
-        if role == LLMRole.TRANSLATE:
+
+        if sys_not_promt is not None:
+            # a stage that knows its model has no trained system turn (the native
+            # Hy-MT arm of #204) says so per call; nothing else overrides the flag
+            use_sys_not_promt = sys_not_promt
+        elif role == LLMRole.TRANSLATE:
             use_sys_not_promt = config.sys_not_promt_translate
         else:
             use_sys_not_promt = config.sys_not_promt_proofread
@@ -800,7 +874,11 @@ class LLMService:
                     retry_count=retry_count + 1,
                     track_tokens=track_tokens,
                     allow_empty=allow_empty,
-                    temperature=enhanced_temp  # Pass modified temperature
+                    temperature=enhanced_temp,  # Pass modified temperature
+                    # the resolved value, not None: a retry of a call the model was
+                    # given in one message must not answer with a system turn the
+                    # model has no trained place for
+                    sys_not_promt=use_sys_not_promt
                 )
                 
                 # Add retry tokens to metrics
@@ -850,8 +928,21 @@ class TranslationPipeline:
                 metadata={"prompt_style": context.style, "skipped": "empty_input"}
             )
         
-        # JSON mode: prepare structured JSON input
-        json_mode = config.json_mode
+        # The native Hy-MT contract (#204) is chosen BEFORE the JSON branch, and
+        # only for this stage. An MT-specialised model is trained on an
+        # instruction that stands in its user turn, while JSON_MODE=true (the
+        # default) put every INITIAL call of every Hy-MT run into the generic
+        # JSON prompt — so the native branch never ran.
+        #
+        # `style == 'xml'` keeps its branch: that prompt is the FB2 contract about
+        # tags surviving, and no vendor template of a translation model carries it.
+        # One source of truth: the stage asks initial_prompt_arm() instead of
+        # re-deriving the routing, so any artifact quoting it cannot disagree.
+        arm = initial_prompt_arm(context.style)
+        hy_native = arm == 'hy-native'
+        json_mode = arm == 'json'
+        note_initial_prompt(arm)
+
         if json_mode:
             json_input = json.dumps({
                 "source": context.source_text,
@@ -887,7 +978,7 @@ class TranslationPipeline:
                 vocab_dict=vocab_str,
                 source_text=context.source_text
             )
-        elif _is_hy_mt_model(config.model_translate):
+        elif hy_native:
             # Hy-MT3 native contract (#204 follow-up): the glossary goes in as
             # `X translates to Y` lines under the prompt's reference header,
             # the languages as full names — served aliases (hy-mt3-30b-a3b)
@@ -929,7 +1020,11 @@ class TranslationPipeline:
             user_prompt=user_prompt,
             max_tokens=MAX_TOKENS_PER_CHUNK,
             stage=TranslationStage.INITIAL,  # Stage-specific temperature
-            json_mode=json_mode
+            json_mode=json_mode,
+            # the native arm of #204: Hy-MT3 has no trained system turn, so the
+            # rules of `initial_translation.system` go in the user message,
+            # where the model was trained to read them
+            sys_not_promt=True if hy_native else None
         )
         
         text = remove_tags_with_check(text, "initial_translation", LLMRole.TRANSLATE)
@@ -942,7 +1037,8 @@ class TranslationPipeline:
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
                 max_tokens=MAX_TOKENS_PER_CHUNK,
-                stage=TranslationStage.INITIAL
+                stage=TranslationStage.INITIAL,
+                sys_not_promt=True if hy_native else None
             )
             text = remove_tags_with_check(retry_text, "initial_translation_retry", LLMRole.TRANSLATE)
             tokens_used += retry_tokens
@@ -960,7 +1056,8 @@ class TranslationPipeline:
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
                 max_tokens=MAX_TOKENS_PER_CHUNK,
-                stage=TranslationStage.INITIAL
+                stage=TranslationStage.INITIAL,
+                sys_not_promt=True if hy_native else None
             )
             retry_text = remove_tags_with_check(retry_text, "initial_translation_retry", LLMRole.TRANSLATE)
             tokens_used += retry_tokens
