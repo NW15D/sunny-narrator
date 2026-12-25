@@ -183,12 +183,15 @@ def _descendant(parent, name: str):
 
 def _header_parser():
     # Same hardening as get_safe_xml_parser(); recover=True keeps the tolerance
-    # bs4 had. remove_blank_text drops the pretty-print whitespace of the
-    # source so inserted nodes end up right next to their neighbours
-    # (`<lang>ru</lang><src-lang>en</src-lang>`), not behind a stray newline.
+    # bs4 had. remove_blank_text is explicitly OFF: libxml2's blank-text rule
+    # also drops a whitespace-only text node that is significant in mixed
+    # content, so `<emphasis>Hello</emphasis> <emphasis>world</emphasis>`
+    # came back as "Helloworld" (issue #205 review, Blocker 1). The glued
+    # inserts the writer wants (`<lang>ru</lang><src-lang>en</src-lang>`) are
+    # made by putting the new node right after its anchor instead.
     return etree.XMLParser(resolve_entities=False, no_network=True,
-                           dtd_validation=False, huge_tree=True,
-                           recover=True, remove_blank_text=True)
+                           dtd_validation=False, huge_tree=False,
+                           recover=True, remove_blank_text=False)
 
 
 def _load_header(header: str):
@@ -229,6 +232,34 @@ def _parse_header(header: str, want_xlink: bool = False):
     fb2_ns = root.nsmap.get(None)
     q = (lambda name: '{%s}%s' % (fb2_ns, name)) if fb2_ns else (lambda name: name)
     return root, had_closer, had_root, q
+
+
+def _insert_after(anchor, node):
+    """Place node right behind anchor, welded to it.
+
+    The header is parsed with blank text kept (mixed content must survive),
+    so the source's indentation lives in the tails. lxml leaves the anchor's
+    tail in place when a node is added after it, which would put a newline
+    between the pair; moving the tail onto the new node makes them read
+    `<lang>ru</lang><src-lang>en</src-lang>` and keeps the following
+    siblings' indentation.
+    """
+    tail = anchor.tail
+    anchor.addnext(node)
+    anchor.tail = None
+    node.tail = tail
+    return node
+
+
+def _insert_before(anchor, node):
+    """Place node right in front of anchor, welded to it (see _insert_after).
+
+    lxml gives the new node an empty tail, so the whitespace that separated
+    anchor from what precedes it stays put and the pair ends up glued.
+    """
+    anchor.addprevious(node)
+    node.tail = None
+    return node
 
 
 def _dump_header(root, had_closer: bool, had_root: bool = True) -> str:
@@ -282,11 +313,16 @@ def update_header_with_metadata(header: str, metadata: Dict[str, Any]) -> str:
         anchor = existing[0] if existing else _child(title_info, 'book-title')
         for author_tag in new_authors:
             if anchor is not None:
-                anchor.addprevious(author_tag)
+                _insert_before(anchor, author_tag)
             else:
                 title_info.append(author_tag)
+        # The removed blocks owned the indentation that followed them; hand it
+        # to the last new block so the next sibling is not glued on.
+        tail = existing[0].tail if existing else None
         for author_tag in existing:
             title_info.remove(author_tag)
+        if new_authors and tail:
+            new_authors[-1].tail = tail
 
     # Update language: the book is now in the target language; keep the
     # original one as <src-lang>.
@@ -299,7 +335,7 @@ def update_header_with_metadata(header: str, metadata: Dict[str, Any]) -> str:
             if old_lang and old_lang != lang and _child(title_info, 'src-lang') is None:
                 src_tag = etree.Element(q('src-lang'))
                 src_tag.text = old_lang
-                lang_tag.addnext(src_tag)
+                _insert_after(lang_tag, src_tag)
             lang_tag.text = lang
         elif lang:
             lang_tag = etree.Element(q('lang'))
@@ -308,7 +344,7 @@ def update_header_with_metadata(header: str, metadata: Dict[str, Any]) -> str:
                            for name in ('src-lang', 'translator', 'sequence')
                            if _child(title_info, name) is not None), None)
             if anchor is not None:
-                anchor.addprevious(lang_tag)
+                _insert_before(anchor, lang_tag)
             else:
                 title_info.append(lang_tag)
 
@@ -406,7 +442,7 @@ def replace_cover_image(header: str, footer: str, body: str, new_content: str) -
             # <coverpage> precedes <lang> in the FB2 schema order
             lang_tag = _child(title_info, 'lang')
             if lang_tag is not None:
-                lang_tag.addprevious(cover_tag)
+                _insert_before(lang_tag, cover_tag)
             else:
                 title_info.append(cover_tag)
             header = _dump_header(root, had_closer, had_root)

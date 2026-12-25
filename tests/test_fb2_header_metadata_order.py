@@ -86,3 +86,34 @@ def test_undecodable_cover_data_falls_back_to_png():
     from src.xml_utils import sniff_base64_image_type
     assert sniff_base64_image_type('%%%') == 'image/png'
     assert sniff_base64_image_type('') == 'image/png'
+
+
+MIXED_CONTENT_HEADER = (
+    '<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">'
+    '<description><title-info><genre>prose_classic</genre>'
+    '<author><last-name>A</last-name></author><book-title>T</book-title>'
+    '<annotation><p><emphasis>Hello</emphasis> <emphasis>world</emphasis></p></annotation>'
+    '<lang>en</lang></title-info></description>'
+)
+
+
+def test_mixed_content_annotation_keeps_its_space_when_metadata_omits_it():
+    """The header writer must not eat significant whitespace (issue #205 review).
+
+    metadata has no 'annotation' key, so <annotation> is passed through
+    untouched - and a space that separates two inline elements is content, not
+    pretty-printing: dropping it turns "Hello world" into "Helloworld".
+    """
+    header = fb2.update_header_with_metadata(
+        MIXED_CONTENT_HEADER, {'book-title': 'T2', 'lang': 'ru'})
+    assert '<emphasis>Hello</emphasis> <emphasis>world</emphasis>' in header
+    assert '<emphasis>Hello</emphasis><emphasis>world</emphasis>' not in header
+
+
+def test_mixed_content_annotation_keeps_its_space_in_a_pretty_printed_header():
+    """Same guard for a source header indented over several lines: the
+    indentation may be dropped or kept, the in-word space may not be."""
+    header = fb2.update_header_with_metadata(
+        MIXED_CONTENT_HEADER.replace('><', '>\n    <'), {'book-title': 'T2'})
+    annotation = header[header.index('<annotation>'):header.index('</annotation>')]
+    assert 'Hello</emphasis> <emphasis>world' in annotation
