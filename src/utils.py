@@ -271,6 +271,19 @@ _GENDERS_BLOCK_RE = re.compile(r'<genders>(.*?)(?:</genders>|(?=<terms>)|$)', re
 _TERMS_BLOCK_RE = re.compile(r'<terms>(.*?)(?:</terms>|(?=<genders>)|$)', re.DOTALL | re.IGNORECASE)
 _VALID_GENDERS = {'he', 'she', 'it', 'they'}
 
+# A translation that is a placeholder and not content: `<translated>`, or the
+# bare word of the template. A verbatim MT model (hy-mt, FAST_TRANS) copies the
+# example line of the synopsis dictionary_rules prompt as it is; a placeholder
+# is not a candidate that was lost, it is a model that had nothing to say: no
+# translation to keep, no WARNING to raise (#239).
+_PLACEHOLDER_TARGET_RE = re.compile(
+    r'^[<\[{]?\s*(?:translated|translation|target|перевод|переведено|翻译)\s*[>\]}]?$',
+    re.IGNORECASE)
+
+
+def _placeholder_target(target: str) -> bool:
+    return bool(_PLACEHOLDER_TARGET_RE.match(target.strip()))
+
 
 def _min_term_length(term: str) -> int:
     # Two CJK/Hangul/Thai characters already make a word
@@ -313,6 +326,12 @@ def extract_dictionary_candidates(text: str, source_text: str,
             source, target = parts[0], parts[1]
             gender = parts[2].lower() if category == 'PERSON' else ''
             if not source or not target or source.lower() in seen:
+                continue
+            if _placeholder_target(target):
+                # the example line of the prompt, echoed by a verbatim model:
+                # nothing to keep, and nothing lost (#239)
+                logger.debug(f"Synopsis {category} candidate {source!r} dropped: "
+                             f"the translation is a placeholder: {target!r}")
                 continue
             if category == 'PERSON':
                 if gender not in _VALID_GENDERS or source.lower() not in source_lower:
