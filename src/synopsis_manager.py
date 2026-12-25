@@ -17,6 +17,7 @@ Purpose:
 """
 
 import logging
+import re
 from typing import List, Dict, Optional
 from dataclasses import dataclass, field
 
@@ -47,11 +48,10 @@ class SectionContext:
         self.accumulated_synopsis = " ".join(recent_synopses)
     
     def get_synopsis_for_next_chunk(self) -> str:
-        """Get synopsis for the next chunk in this section."""
-        # First chunk: empty synopsis
-        if len(self.chunk_synopses) == 0:
-            return ""
-        # Subsequent chunks: accumulated synopsis
+        """Get synopsis for the next chunk in this section.
+
+        Empty list (first chunk) yields an empty accumulated synopsis.
+        """
         return self.accumulated_synopsis
 
 
@@ -184,24 +184,17 @@ class SynopsisManager:
         if section_idx >= 0 and chunk_idx >= 0 and self.character_registry:
             char_context = self.character_registry.get_character_context_line(section_idx, chunk_idx)
         
-        # Generate content synopsis (first sentence as fallback)
-        sentences = text.split('.')
-        first_sentence = sentences[0].strip() if sentences else text
-        
+        # Generate content synopsis (first sentence as fallback).
+        # str.split always returns a non-empty list, so the first element exists.
+        content = text.split('.')[0].strip()
+
         # Clean up XML tags
-        import re
-        content = re.sub(r'<[^>]+>', '', first_sentence)
-        content = content.strip()
-        
+        content = re.sub(r'<[^>]+>', '', content).strip()
+
         # Combine character context + content
-        if char_context:
-            synopsis = f"{char_context}. {content}"
-        else:
-            synopsis = content
-        
+        synopsis = f"{char_context}. {content}" if char_context else content
+
         return synopsis[:self.max_synopsis_chars]
-    
-    
 
 
 # Global manager instance
