@@ -976,7 +976,7 @@ class TranslationPipeline:
             logger.debug(f"[synopsis] Skipping: translation too short ({len(translation)} < {MIN_SYNOPSIS_LENGTH} chars)")
             return TranslationResult(
                 stage=TranslationStage.SYNOPSIS,
-                llm_role=LLMRole.TRANSLATE,
+                llm_role=LLMRole.PROOFREAD,
                 text="",
                 tokens_used=0
             )
