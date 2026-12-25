@@ -1031,7 +1031,7 @@ class TranslationPipeline:
         
         # Retry if text became empty after remove_tags
         if not text or len(text.strip()) == 0:
-            logger.error(f"Text became empty after remove_tags, retrying...")
+            logger.error("Text became empty after remove_tags, retrying...")
             retry_text, retry_tokens = llm_service.complete(
                 role=LLMRole.TRANSLATE,
                 system_prompt=system_prompt,
@@ -1132,7 +1132,7 @@ class TranslationPipeline:
 
         # Synopsis can be empty - pipeline continues without it
         if not text or len(text.strip()) == 0:
-            logger.warning(f"WARNING [synopsis]: Empty synopsis returned, continuing without synopsis")
+            logger.warning("WARNING [synopsis]: Empty synopsis returned, continuing without synopsis")
             text = ""
 
         return TranslationResult(
@@ -1935,7 +1935,7 @@ def parse_json_response(text: str) -> tuple:
                 return suggestions.strip(), True
         
         # JSON found but no valid content
-        logger.debug(f"JSON parsed but no valid 'translation' or 'suggestions' key")
+        logger.debug("JSON parsed but no valid 'translation' or 'suggestions' key")
         return text.strip(), False
         
     except (json.JSONDecodeError, KeyError, TypeError) as e:

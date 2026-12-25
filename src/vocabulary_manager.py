@@ -666,7 +666,7 @@ class VocabularyManager:
         # Build new lines to append
         new_lines = []
         if chunk_num == 1:
-            new_lines.append(f"\n# --- Translated Terms (Format: source = target, category, gender, notes) ---\n")
+            new_lines.append("\n# --- Translated Terms (Format: source = target, category, gender, notes) ---\n")
         else:
             new_lines.append(f"\n# --- Chunk {chunk_num}/{total_chunks} ---\n")
         

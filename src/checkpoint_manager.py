@@ -175,7 +175,7 @@ class CheckpointManager:
                 os.replace(self.checkpoint_path, corrupt_path)
                 logger.warning(f"Corrupt checkpoint saved as: {corrupt_path}")
             except OSError:
-                logger.error(f"Could not save corrupt checkpoint backup")
+                logger.error("Could not save corrupt checkpoint backup")
             logger.warning(f"Checkpoint corrupted ({e}), starting fresh")
             return None
 

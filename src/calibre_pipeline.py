@@ -272,7 +272,7 @@ class TempDir:
         self.path = tempfile.mkdtemp(prefix=self.prefix)
         return self.path
     
-    def __exit__(self, exc_type, exc_val, exc_tb):
+    def __exit__(self, _exc_type, _exc_val, _exc_tb):
         if self.path and os.path.exists(self.path):
             shutil.rmtree(self.path)
         return False
@@ -2234,8 +2234,8 @@ def validate_output(output_path: str, output_format: str) -> ValidationReport:
         report = ValidationReport(is_valid=False, file_path=output_path, format=fmt)
         report.add_issue(
             "error",
-            f"FB2 output is not supported by the Calibre pipeline. "
-            f"Use the classic pipeline for FB2.",
+            "FB2 output is not supported by the Calibre pipeline. "
+            "Use the classic pipeline for FB2.",
         )
         return report
     else:
@@ -2650,7 +2650,7 @@ def run_pipeline(
         if validation.is_valid:
             logger.info(f"  ✓ {validation.summary()}")
         else:
-            logger.error(f"  ✗ Validation failed:")
+            logger.error("  ✗ Validation failed:")
             for issue in validation.issues:
                 logger.error(f"    [{issue.severity.upper()}] {issue.message}")
             _enforce_validation(validation, allow_invalid)
