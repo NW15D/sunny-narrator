@@ -170,6 +170,51 @@ _GENDER_LABELS = {
 }
 
 
+def _is_hy_mt_model(name: Optional[str]) -> bool:
+    """True when the translate slot runs a Tencent Hy-MT family model
+    (Hunyuan-MT-7B, Hy-MT2, Hy-MT3 — any casing, GGUF alias included).
+    Issue #204 follow-up: the exact match "Hunyuan" left a served alias
+    like `hy-mt3-30b-a3b` on the generic prompt branch."""
+    n = (name or '').lower().replace('_', '-')
+    return 'hunyuan' in n or 'hy-mt' in n
+
+
+# Hy-MT3 names its languages in the prompt in full ("Russian", not "ru"):
+# a code instead of a name breaks the output (HF card). 'zh' is spelled as
+# in dict_convert.lang_name: the model answers in Traditional without it.
+_HY_MT3_LANG_NAMES = {'zh': 'Chinese (Simplified)'}
+
+
+def _hy_mt3_lang(lang: str) -> str:
+    """Full prompt name of a language for the Hy-MT3 branch: 'ru'/'russian'
+    -> 'Russian'; an unknown value is passed capitalized as-is."""
+    code = lexicon.lang_code(lang)
+    return _HY_MT3_LANG_NAMES.get(code) or lexicon.language_name(code)
+
+
+def _format_hy_mt3(
+    vocab_dict: Optional[Dict[str, str]] = None,
+    vocab_entries: Optional[List[Any]] = None
+) -> str:
+    """Hy-MT3 native terminology contract (#204): one `X translates to Y`
+    line per term (the block is introduced by the prompt header). The
+    category/notes that _format_vocab_for_prompt carries are dropped —
+    the model was trained on plain pairs; genders still travel through
+    the <characters> block. Prefers vocab_entries, falls back to vocab_dict."""
+    if vocab_entries:
+        lines, seen = [], set()
+        for entry in vocab_entries:
+            source = (getattr(entry, 'source', '') or '').strip()
+            target = (getattr(entry, 'target', '') or '').strip()
+            if source and target and source not in seen:
+                seen.add(source)
+                lines.append(f"{source} translates to {target}")
+        return "\n".join(lines)
+    return "\n".join(f"{source} translates to {target}"
+                     for source, target in (vocab_dict or {}).items()
+                     if source and target)
+
+
 def build_synopsis_characters(vocab_entries, translation: str) -> str:
     """
     List the dictionary characters that appear in the translated chunk,
@@ -198,12 +243,15 @@ def build_synopsis_characters(vocab_entries, translation: str) -> str:
     return "<characters>\n" + "\n".join(lines) + "\n</characters>\n\n"
 
 
-def build_synopsis_glossary(vocab_entries) -> str:
+def build_synopsis_glossary(vocab_entries, native: bool = False) -> str:
     """
     The dictionary entries of this chunk as "source = target" lines for the
     synopsis prompt: the model must not report them, their forms or phrases
     built on them ("Jain node" when "Jain" is listed) as new terms or names.
-    Returns "" without entries.
+    Returns "" without entries. With native (the Hy-MT3 translate model runs
+    this stage too, #204 follow-up) the lines carry the vendor's terminology
+    contract "X translates to Y", the same shape the glossary reaches
+    FirstTranslate with.
     """
     lines, seen = [], set()
     for entry in vocab_entries or []:
@@ -212,7 +260,7 @@ def build_synopsis_glossary(vocab_entries) -> str:
         target = (get('target', '') or '').strip()
         if source and target and source not in seen:
             seen.add(source)
-            lines.append(f"{source} = {target}")
+            lines.append(f"{source} translates to {target}" if native else f"{source} = {target}")
     if not lines:
         return ""
     return "<glossary>\n" + "\n".join(lines) + "\n</glossary>\n\n"
@@ -820,16 +868,19 @@ class TranslationPipeline:
                 vocab_dict=vocab_str,
                 source_text=context.source_text
             )
-        elif config.model_translate == "Hunyuan":
-            # Format vocab for prompt: prefer vocab_entries, fallback to vocab_dict
-            vocab_str = _format_vocab_for_prompt(
+        elif _is_hy_mt_model(config.model_translate):
+            # Hy-MT3 native contract (#204 follow-up): the glossary goes in as
+            # `X translates to Y` lines under the prompt's reference header,
+            # the languages as full names — served aliases (hy-mt3-30b-a3b)
+            # reach this branch too, not only MODEL_TRANSLATE=Hunyuan.
+            vocab_str = _format_hy_mt3(
                 vocab_dict=context.vocab_dict,
                 vocab_entries=context.vocab_entries
             )
             user_prompt = config.get_prompt(
                 "initial_translation", "user_hunyuan",
-                source_lang=context.source_lang,
-                target_lang=context.target_lang,
+                source_lang=_hy_mt3_lang(context.source_lang),
+                target_lang=_hy_mt3_lang(context.target_lang),
                 outline_text=context.outline_text,
                 vocab_dict=vocab_str,
                 source_text=context.source_text
@@ -930,14 +981,18 @@ class TranslationPipeline:
                 tokens_used=0
             )
         
-        prompt_key = "user_hunyuan" if config.model_translate == "Hunyuan" else "user"
+        # The SYNOPSIS stage runs on the translate slot, so the Hy-MT3 native
+        # contract of #204 applies here too: glossary lines as "X translates
+        # to Y", the language by its full name — a code breaks Hy-MT3 output.
+        _hy = _is_hy_mt_model(config.model_translate)
+        prompt_key = "user_hunyuan" if _hy else "user"
         user_prompt = config.get_prompt(
             "synopsis", prompt_key,
-            target_lang=context.target_lang,
+            target_lang=_hy_mt3_lang(context.target_lang) if _hy else context.target_lang,
             source_text=context.source_text,
             final_translation=translation,
             characters_block=build_synopsis_characters(context.vocab_entries, translation),
-            glossary_block=build_synopsis_glossary(context.vocab_entries),
+            glossary_block=build_synopsis_glossary(context.vocab_entries, native=_hy),
             dictionary_rules=config.get_prompt("synopsis", "dictionary_rules")
         )
         system_prompt = config.get_prompt("synopsis", "system")

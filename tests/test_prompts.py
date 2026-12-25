@@ -71,3 +71,27 @@ def test_reflection_gives_self_contained_fixes_and_improve_accepts_none():
     system = config.get_prompt("reflection", "system", **TR)
     assert "{" not in system and "NO CHANGES" in system and "russian" in system
     assert "NO CHANGES" in config.get_prompt("improve", "system", **TR)
+
+
+def test_hy_mt3_branch_native_glossary_and_full_language_names():
+    """#204 follow-up: a served Hy-MT3 alias (not only MODEL_TRANSLATE=Hunyuan)
+    must reach the user_hunyuan branch, with the native `X translates to Y`
+    glossary and full language names — codes break Hy-MT3 output (HF card)."""
+    import src.utils as u
+    assert u._is_hy_mt_model("hy-mt3-30b-a3b")
+    assert u._is_hy_mt_model("Hunyuan-MT-7B")
+    assert u._is_hy_mt_model("Hunyuan")
+    assert not u._is_hy_mt_model("Gemma4-26B")
+    assert u._format_hy_mt3(vocab_dict={"Jain": "Джайны", "": "x", "a": ""}) \
+        == "Jain translates to Джайны"
+
+    class _E:
+        def __init__(self, src, tgt, cat=""):
+            self.source, self.target, self.category = src, tgt, cat
+    # entries win over the dict, dupes and category-less noise drop out
+    assert u._format_hy_mt3(vocab_entries=[_E("Jain", "Джайны", "ORG"), _E("Jain", "dup"),
+                                           _E("lord", "господин")]) \
+        == "Jain translates to Джайны\nlord translates to господин"
+    assert u._hy_mt3_lang("ru") == "Russian"
+    assert u._hy_mt3_lang("french") == "French"
+    assert u._hy_mt3_lang("zh") == "Chinese (Simplified)"
