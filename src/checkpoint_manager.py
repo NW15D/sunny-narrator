@@ -166,7 +166,9 @@ class CheckpointManager:
         try:
             with open(self.checkpoint_path, 'r', encoding='utf-8') as f:
                 checkpoint = json.load(f)
-        except (json.JSONDecodeError, ValueError, OSError) as e:
+        except (ValueError, OSError) as e:
+            # json.JSONDecodeError is a subclass of ValueError; listing both
+            # was redundant (gl221-f2 mechanical dedup, behavior identical).
             # Save corrupt backup
             corrupt_path = self.checkpoint_path + ".corrupt"
             try:
