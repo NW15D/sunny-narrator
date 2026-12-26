@@ -52,7 +52,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from src.stage_pipeline import StageSequencer, chunk_slot, COMMITTED
 from src.checkpoint_manager import (CheckpointManager, compute_fingerprint,
-                                    fp_params as _fp_params, dict_sha256_for)
+                                    fp_params as _fp_params)
 from src import lexicon, markdown_utils
 from src.config import default_country
 from src.markdown_utils import sanitize_surrogates
