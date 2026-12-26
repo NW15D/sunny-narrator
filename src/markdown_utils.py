@@ -36,6 +36,13 @@ _BREAK_PADDING = frozenset(' \t\r\n\f\v')
 _BREAK_NBSP = frozenset('\xa0\u2007\u202f')
 
 
+def _break_signs(text: str) -> List[str]:
+    """The characters of *text* left after the ASCII padding is dropped — the
+    payload both break predicates then judge (nothing left means a blank
+    separator, not a break)."""
+    return [ch for ch in (text or '') if ch not in _BREAK_PADDING]
+
+
 def is_source_break(text: str) -> bool:
     """True when a whole source paragraph is a scene break — the counting side's shape.
 
@@ -51,7 +58,7 @@ def is_source_break(text: str) -> bool:
     set, so an em dash stays a paragraph. ASCII spaces and newlines are padding;
     a paragraph of nothing but padding is a blank separator, not a break.
     """
-    signs = [ch for ch in (text or '') if ch not in _BREAK_PADDING]
+    signs = _break_signs(text)
     if not signs:
         return False
     return all(ch in _BREAK_CHARS or ch.isspace() for ch in signs)
@@ -84,7 +91,7 @@ def is_break_text(text: str) -> bool:
     ``_BREAK_CHARS`` — the protection is one mechanism, extended, not a second
     one beside it (invariant 1 of issue #169).
     """
-    signs = [ch for ch in (text or '') if ch not in _BREAK_PADDING]
+    signs = _break_signs(text)
     if not signs:
         return False
     if all(ch in _BREAK_NBSP for ch in signs):
@@ -126,6 +133,108 @@ def is_divider(line: str) -> bool:
     return _DIVIDER_RE.match(line) is not None or is_break_text(line)
 
 
+
+
+_LIST_ITEM_RE = re.compile(r'^[-*+]\s')
+_ORDERED_ITEM_RE = re.compile(r'^\d+\.\s')
+_HEADING_RE = re.compile(r'^#{1,6}\s')
+
+
+def _continues_blockquote(line: str, prev: str) -> bool:
+    """True when *line* belongs to the blockquote that ends in *prev*: an
+    explicit '>' line, or a lazy continuation — non-empty prose that opens no
+    other block, following a quoted line."""
+    s = line.strip()
+    return s.startswith('>') or (
+        s and not _HEADING_RE.match(s) and not s.startswith('```')
+        and not s.startswith('|') and not _LIST_ITEM_RE.match(s)
+        and not _ORDERED_ITEM_RE.match(s) and prev.strip().startswith('>'))
+
+
+def _continues_list(lines: List[str], i: int) -> bool:
+    """True when lines[i] continues the list block being collected: an item,
+    an indented continuation, or a blank line with an item/indented line after."""
+    s = lines[i].strip()
+    return (_LIST_ITEM_RE.match(s) or _ORDERED_ITEM_RE.match(s) or
+            (lines[i].startswith('  ') and s) or
+            (s == '' and i + 1 < len(lines) and
+             (_LIST_ITEM_RE.match(lines[i + 1].strip()) or
+              _ORDERED_ITEM_RE.match(lines[i + 1].strip()) or
+              lines[i + 1].startswith('  '))))
+
+
+def _starts_new_block(line: str) -> bool:
+    """True when *line* ends a plain paragraph: blank or the first line of
+    any structural block (fence, divider, heading, quote, table, list, image)."""
+    s = line.strip()
+    return (s == '' or s.startswith('```') or is_divider(line) or
+            _HEADING_RE.match(s) or s.startswith('>') or s.startswith('|') or
+            _LIST_ITEM_RE.match(s) or _ORDERED_ITEM_RE.match(s) or
+            re.match(r'!\[', s) is not None)
+# A paragraph that opens with a number marker ('1. Text' / '2) Text'), the
+# shape pandoc turns into an <ol><li> when it is really prose (issue #281).
+_PARA_NUMBER_RE = re.compile(r'^(\d{1,9})([.)])(\s)')
+
+
+def escape_paragraph_numbers(text: str) -> tuple:
+    """Escape the number marker of a solitary numbered paragraph (issue #281).
+
+    A translated paragraph whose text begins with '1. ' reaches pandoc as
+    Markdown ordered-list syntax, and the book loses the paragraph into an
+    ``<ol><li>``. A leading number is a list only when it belongs to a run of
+    two or more adjacent numbered lines (an authored ordered list); a number
+    that stands alone is prose, and its separator is backslash-escaped
+    ('1. Text' -> '1\\. Text') so pandoc keeps it as text.
+
+    The run check is made on the original lines, before any escaping, so the
+    decision never depends on the order of the scan. Lines inside fenced code
+    blocks are left untouched. Already escaped markers do not match (the
+    backslash is not a separator), so the function is idempotent.
+
+    Returns the new text and the number of markers escaped.
+    """
+    lines = (text or '').split('\n')
+    result: List[str] = list(lines)
+    in_fence = False
+    escaped = 0
+    i = 0
+    while i < len(lines):
+        if lines[i].lstrip().startswith('```'):
+            in_fence = not in_fence
+            i += 1
+            continue
+        if in_fence or not _PARA_NUMBER_RE.match(lines[i]):
+            i += 1
+            continue
+        j = i
+        while j + 1 < len(lines) and _PARA_NUMBER_RE.match(lines[j + 1]):
+            j += 1
+        if j == i:                       # a solitary numbered line: prose
+            result[i] = _PARA_NUMBER_RE.sub(r'\1\\\2\3', lines[i], count=1)
+            escaped += 1
+        i = j + 1
+    return '\n'.join(result), escaped
+
+
+# Prompt-label echo (issue #281): the labels a coverage/term rewrite can echo
+# back in front of a paragraph ("Source:", "Translation:"). Leading only, at
+# most three, so a sentence that mentions the word mid-paragraph keeps every
+# word. In this branch there is no coverage_fix module; the helper lives here.
+_LABEL_PREFIX = r'^\s*(?:(?P<em>[*_]{1,3})\s*)?'
+_LABEL_TAIL = r'(?(em)(?P=em)\s*)?'
+_LABEL_RE = re.compile(_LABEL_PREFIX + r'(?:Source|Translation)\s*:\s*' + _LABEL_TAIL, re.I)
+_LABEL_ROUNDS = 3
+
+
+def strip_prompt_labels(line: str) -> str:
+    """The line without leading "Source:" / "Translation:" prompt labels."""
+    text = line or ''
+    for _ in range(_LABEL_ROUNDS):
+        stripped = _LABEL_RE.sub('', text, count=1)
+        if stripped == text:
+            break
+        text = stripped
+    return text
 
 
 def fence_step(line: str, fence: str) -> tuple:
@@ -277,7 +386,7 @@ def parse_structural_blocks(content: str) -> List[tuple]:
             continue
 
         # Heading
-        if re.match(r'^#{1,6}\s', stripped):
+        if _HEADING_RE.match(stripped):
             blocks.append((line, 'heading'))
             i += 1
             continue
@@ -286,13 +395,7 @@ def parse_structural_blocks(content: str) -> List[tuple]:
         if stripped.startswith('>'):
             block_lines = [line]
             i += 1
-            while i < len(lines) and (lines[i].strip().startswith('>') or
-                                       (lines[i].strip() and not re.match(r'^#{1,6}\s', lines[i].strip())
-                                        and not lines[i].strip().startswith('```')
-                                        and not lines[i].strip().startswith('|')
-                                        and not re.match(r'^[-*+]\s', lines[i].strip())
-                                        and not re.match(r'^\d+\.\s', lines[i].strip())
-                                        and block_lines[-1].strip().startswith('>'))):
+            while i < len(lines) and _continues_blockquote(lines[i], block_lines[-1]):
                 block_lines.append(lines[i])
                 i += 1
             blocks.append(('\n'.join(block_lines), 'blockquote'))
@@ -309,22 +412,12 @@ def parse_structural_blocks(content: str) -> List[tuple]:
             continue
 
         # List (unordered or ordered)
-        if re.match(r'^[-*+]\s', stripped) or re.match(r'^\d+\.\s', stripped):
+        if _LIST_ITEM_RE.match(stripped) or _ORDERED_ITEM_RE.match(stripped):
             block_lines = [line]
             i += 1
-            while i < len(lines):
-                s = lines[i].strip()
-                # Continue list: list items, indented continuation, or blank lines within list
-                if (re.match(r'^[-*+]\s', s) or re.match(r'^\d+\.\s', s) or
-                        (lines[i].startswith('  ') and s) or
-                        (s == '' and i + 1 < len(lines) and
-                         (re.match(r'^[-*+]\s', lines[i+1].strip()) or
-                          re.match(r'^\d+\.\s', lines[i+1].strip()) or
-                          lines[i+1].startswith('  ')))):
-                    block_lines.append(lines[i])
-                    i += 1
-                else:
-                    break
+            while i < len(lines) and _continues_list(lines, i):
+                block_lines.append(lines[i])
+                i += 1
             blocks.append(('\n'.join(block_lines), 'list'))
             continue
 
@@ -343,13 +436,7 @@ def parse_structural_blocks(content: str) -> List[tuple]:
         # Regular paragraph — collect contiguous non-empty, non-special lines
         block_lines = [line]
         i += 1
-        while i < len(lines):
-            s = lines[i].strip()
-            if (s == '' or s.startswith('```') or is_divider(lines[i]) or
-                    re.match(r'^#{1,6}\s', s) or s.startswith('>') or
-                    s.startswith('|') or re.match(r'^[-*+]\s', s) or
-                    re.match(r'^\d+\.\s', s) or re.match(r'!\[', s)):
-                break
+        while i < len(lines) and not _starts_new_block(lines[i]):
             block_lines.append(lines[i])
             i += 1
         blocks.append(('\n'.join(block_lines), 'paragraph'))

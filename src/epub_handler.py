@@ -210,14 +210,15 @@ def extract_epub_body(book) -> str:
     items = list(book.get_items_of_type(ebooklib.ITEM_DOCUMENT))
     
     for item in items:
-        if item.get_type() == ebooklib.ITEM_DOCUMENT:
-            # Parse HTML content
-            soup = BeautifulSoup(item.get_content(), 'html.parser')
-            
-            # Convert to FB2 format
-            fb2_section = convert_html_to_fb2_section(soup)
-            if fb2_section:
-                body_content.append(fb2_section)
+        # Every item from `_documents_in_reading_order` is already an
+        # ITEM_DOCUMENT (both of its return paths filter on exactly that).
+        # Parse HTML content
+        soup = BeautifulSoup(item.get_content(), 'html.parser')
+
+        # Convert to FB2 format. The old `if fb2_section:` guard was
+        # unreachable-empty: convert_html_to_fb2_section returns at least
+        # '<section></section>' on every path.
+        body_content.append(convert_html_to_fb2_section(soup))
     
     # Wrap in body tags
     body = "<body>\n"
@@ -268,7 +269,10 @@ def convert_inline_html(element) -> str:
     content = ""
 
     for child in element.children:
-        if hasattr(child, 'name') and child.name:
+        # bs4 nodes always expose `.name` (Tag: the tag string, NavigableString
+        # and its subclasses: None), so the `hasattr` test never decided
+        # anything; `child.name` alone kept the same two branches.
+        if child.name:
             tag_name = child.name
             tag_content = _xml_escape(child.get_text())
 

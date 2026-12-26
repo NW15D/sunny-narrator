@@ -71,3 +71,97 @@ def test_reflection_gives_self_contained_fixes_and_improve_accepts_none():
     system = config.get_prompt("reflection", "system", **TR)
     assert "{" not in system and "NO CHANGES" in system and "russian" in system
     assert "NO CHANGES" in config.get_prompt("improve", "system", **TR)
+
+
+def test_hy_mt3_branch_native_glossary_and_full_language_names():
+    """#204 follow-up: a served Hy-MT3 alias (not only MODEL_TRANSLATE=Hunyuan)
+    must reach the user_hunyuan branch, with the native `X translates to Y`
+    glossary and full language names — codes break Hy-MT3 output (HF card)."""
+    import src.utils as u
+    assert u._is_hy_mt_model("hy-mt3-30b-a3b")
+    assert u._is_hy_mt_model("Hunyuan-MT-7B")
+    assert u._is_hy_mt_model("Hunyuan")
+    assert not u._is_hy_mt_model("Gemma4-26B")
+    assert u._format_hy_mt3(vocab_dict={"Jain": "Джайны", "": "x", "a": ""}) \
+        == "Jain translates to Джайны"
+
+    class _E:
+        def __init__(self, src, tgt, cat=""):
+            self.source, self.target, self.category = src, tgt, cat
+    # entries win over the dict, dupes and category-less noise drop out
+    assert u._format_hy_mt3(vocab_entries=[_E("Jain", "Джайны", "ORG"), _E("Jain", "dup"),
+                                           _E("lord", "господин")]) \
+        == "Jain translates to Джайны\nlord translates to господин"
+    assert u._hy_mt3_lang("ru") == "Russian"
+    assert u._hy_mt3_lang("french") == "French"
+    assert u._hy_mt3_lang("zh") == "Chinese (Simplified)"
+
+
+def test_hy_mt3_initial_translation_prompt_is_native(monkeypatch):
+    """#204 follow-up: a served Hy-MT3 alias (not only MODEL_TRANSLATE=Hunyuan)
+    reaches user_hunyuan with the rewritten reference wording, the native
+    `X translates to Y` glossary and full language names. The generic branch
+    keeps `source = target`."""
+    import src.utils as u
+    seen = []
+
+    def fake_complete(**kw):
+        seen.append(kw['user_prompt'])
+        return "Джайны прошли.", 1
+
+    monkeypatch.setattr(u.llm_service, 'complete', fake_complete)
+    pipeline = u.TranslationPipeline()
+    ctx = u.TranslationContext(source_text="Jain walked", source_lang="en",
+                               target_lang="ru", country="Россия",
+                               vocab_dict={"Jain": "Джайны"})
+    for model in ("hy-mt3-30b-a3b", "Hunyuan"):
+        monkeypatch.setattr(u.config, 'model_translate', model)
+        seen.clear()
+        pipeline.initial_translation(ctx)
+        prompt = seen[0]
+        assert "Reference the following translations:" in prompt, model
+        assert "Jain translates to Джайны" in prompt, model
+        assert "Jain = Джайны" not in prompt, model
+        assert "into Russian" in prompt, model
+    # a generalist model keeps the generic branch untouched
+    monkeypatch.setattr(u.config, 'model_translate', "Gemma4-26B")
+    seen.clear()
+    pipeline.initial_translation(ctx)
+    assert "Reference the following translations:" not in seen[0]
+    assert "Jain = Джайны" in seen[0] and "translates to Джайны" not in seen[0]
+
+
+def test_hy_mt3_synopsis_prompt_is_native(monkeypatch):
+    """#204 follow-up: the SYNOPSIS stage runs on the translate slot too, so a
+    Hy-MT model gets the same native contract there: the glossary as
+    `X translates to Y` lines and the language by its full name. Other models
+    keep the `source = target` dialect untouched."""
+    import src.utils as u
+    seen = []
+
+    def fake_complete(**kw):
+        seen.append(kw['user_prompt'])
+        return "Синопсис.", 1
+
+    monkeypatch.setattr(u.llm_service, 'complete', fake_complete)
+    pipeline = u.TranslationPipeline()
+    ctx = u.TranslationContext(source_text="Jain walked", source_lang="en",
+                               target_lang="ru", country="Россия",
+                               vocab_entries=[{"source": "Jain", "target": "Джайны"}])
+    long_translation = "Джайны прошли. " * 30  # over the MIN_SYNOPSIS_LENGTH floor
+
+    for model in ("hy-mt3-30b-a3b", "Hunyuan"):
+        monkeypatch.setattr(u.config, 'model_translate', model)
+        seen.clear()
+        pipeline.generate_synopsis(ctx, long_translation)
+        prompt = seen[0]
+        assert "Jain translates to Джайны" in prompt, model
+        assert "Jain = Джайны" not in prompt, model
+        assert "in Russian:" in prompt, model
+
+    # a generalist model keeps the generic synopsis glossary and language code
+    monkeypatch.setattr(u.config, 'model_translate', "Gemma4-26B")
+    seen.clear()
+    pipeline.generate_synopsis(ctx, long_translation)
+    assert "Jain = Джайны" in seen[0] and "translates to Джайны" not in seen[0]
+    assert "in ru:" in seen[0]

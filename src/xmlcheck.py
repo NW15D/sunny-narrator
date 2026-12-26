@@ -30,6 +30,16 @@ def _get_fb2_schema():
     return _XSD_CACHE['schema'], _XSD_CACHE['path']
 
 
+def _format_error_log(error_log) -> list:
+    """Format lxml error-log entries as 'Line N, Column M: message' strings.
+
+    Shared by the schema-validation and XMLSyntaxError paths, which previously
+    carried identical formatting loops.
+    """
+    return [f"Line {error.line}, Column {error.column}: {error.message}"
+            for error in error_log]
+
+
 def validate_fb2(xml_string: str) -> list:
     """
     Validates the FB2 XML string using lxml and the local XSD schema.
@@ -58,12 +68,10 @@ def validate_fb2(xml_string: str) -> list:
         
         # Validate against schema
         if not xml_schema.validate(doc):
-            for error in xml_schema.error_log:
-                 errors.append(f"Line {error.line}, Column {error.column}: {error.message}")
-        
+            errors.extend(_format_error_log(xml_schema.error_log))
+
     except etree.XMLSyntaxError as e:
-        for error in e.error_log:
-            errors.append(f"Line {error.line}, Column {error.column}: {error.message}")
+        errors.extend(_format_error_log(e.error_log))
             
     except Exception as e:
         errors.append(f"General Validation Error: {str(e)}")

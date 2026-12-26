@@ -18,12 +18,14 @@ Workflow:
 
 import csv
 import io
+import json
 import os
 import re
 import tempfile
 import logging
 import fcntl
-from typing import Dict, List, Optional, Tuple
+import threading
+from typing import Any, Dict, List, Optional, Tuple
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -74,6 +76,13 @@ def looks_like_proper_name(source: str) -> bool:
     )
 
 
+def _entry_key(source: str) -> str:
+    """The key of an entry in the in-memory vocabulary ("Jain node" ->
+    "jain_node"): every reader and writer of self.vocab derives it the same
+    way, so the four copies of the expression live here."""
+    return source.replace(' ', '_').lower()
+
+
 class CandidateMatcher:
     """
     Decides what a dictionary candidate reported by the synopsis stage is
@@ -102,9 +111,11 @@ class CandidateMatcher:
 
     def __init__(self, source_lang: str):
         self.source_lang = source_lang
-        self._by_words: Dict[str, object] = {}
-        self._by_target: Dict[str, object] = {}
-        self._by_source: Dict[str, object] = {}
+        # refs are opaque handles: a `dict_clean` row (a dict) or a
+        # VocabularyManager entry — the caller keeps the shape (#232).
+        self._by_words: Dict[str, Any] = {}
+        self._by_target: Dict[str, Any] = {}
+        self._by_source: Dict[str, Any] = {}
 
     def add(self, source: str, target: str, ref) -> None:
         key = lexicon.word_key(source)
@@ -243,15 +254,64 @@ def apply_dictionary_candidates(dict_file: str, candidates: List[Dict[str, str]]
     while lines and not lines[-1].strip():
         lines.pop()
     content = '\n'.join(lines + appended) + '\n'
-    tmp_fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(dict_file) or '.', suffix='.tmp')
+    _write_atomic(dict_file, content)
+    return updated, len(appended)
+
+
+def _write_atomic(path: str, content: str) -> None:
+    """Write content to a temp file beside `path` and rename it into place;
+    the temp file is removed when the write or the rename fails. The one
+    implementation of the write both .dic writers use (the .dic is never
+    left half-written)."""
+    tmp_fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(path) or '.', suffix='.tmp')
     try:
         with os.fdopen(tmp_fd, 'w', encoding='utf-8') as f:
             f.write(content)
-        os.replace(tmp_path, dict_file)
+        restore_file_mode(tmp_path, path)
+        os.replace(tmp_path, path)
     except Exception:
         os.unlink(tmp_path)
         raise
-    return updated, len(appended)
+
+
+def restore_file_mode(tmp_path: str, target: str) -> None:
+    """mkstemp creates 0600: give the temp file the mode of the file it is
+    about to replace, or the umask default for a new one, so a rewritten .dic
+    does not become private to its owner."""
+    try:
+        mode = os.stat(target).st_mode & 0o777
+    except OSError:
+        umask = os.umask(0)
+        os.umask(umask)
+        mode = 0o666 & ~umask
+    try:
+        os.chmod(tmp_path, mode)
+    except OSError:
+        pass
+
+
+def parse_candidate_json(text: str) -> list:
+    """Parse the JSON form of an LLM candidate answer into a list of terms.
+
+    The extractor answers either with a bare JSON array of objects or with an
+    object of the {"terms": [...]} shape (the wire form of the vocabulary
+    prompt). The strategy is the one _parse_and_append_chunk used: the first
+    JSON array of objects found in the text, else the first {"terms": [...]}
+    object. Anything unparsable yields an empty list, so the caller can fall
+    back to the markdown/plain-text strategies.
+    """
+    terms = []
+    try:
+        json_array_match = re.search(r'\[\s*\{.*?\}\s*\]', text, re.DOTALL)
+        if json_array_match:
+            terms = json.loads(json_array_match.group(0))
+        else:
+            json_obj_match = re.search(r'\{\s*"terms"\s*:\s*\[.*?\]\s*\}', text, re.DOTALL)
+            if json_obj_match:
+                terms = json.loads(json_obj_match.group(0)).get('terms', [])
+    except (json.JSONDecodeError, ValueError) as e:
+        logger.debug(f"JSON parsing failed: {e}")
+    return terms
 
 
 class DictionaryCreatedSignal(Exception):
@@ -326,6 +386,10 @@ class VocabularyManager:
         self.session_candidates: List[Dict[str, str]] = []
         # CandidateMatcher over self.vocab, built on first use, reset by load()
         self._matcher: Optional[CandidateMatcher] = None
+        # Issue #202 port (DEF-C2): guards everything two parallel chunk
+        # workers touch at once — the vocabulary dict, the matched-terms cache
+        # and session_candidates. An RLock: the record/merge helpers nest.
+        self._lock = threading.RLock()
         
     def initialize(self, source_text: Optional[str] = None) -> Dict[str, VocabEntry]:
         """
@@ -366,15 +430,7 @@ class VocabularyManager:
 
     def _atomic_write(self, content: str):
         """Write content to dict_file atomically (write to temp, then rename)."""
-        dir_path = os.path.dirname(self.dict_file)
-        tmp_fd, tmp_path = tempfile.mkstemp(dir=dir_path, suffix='.tmp')
-        try:
-            with os.fdopen(tmp_fd, 'w', encoding='utf-8') as f:
-                f.write(content)
-            os.replace(tmp_path, self.dict_file)
-        except Exception:
-            os.unlink(tmp_path)
-            raise
+        _write_atomic(self.dict_file, content)
 
     def build_dictionary(self, source_text: Optional[str] = None,
                          min_count_ner: int = 5, min_count_word: int = 10,
@@ -413,8 +469,6 @@ class VocabularyManager:
         
         if use_ner is None:
             use_ner = config.ner_opt
-        if use_ner and not ner_module:
-            raise RuntimeError("NER module (spaCy) is not available, cannot build the dictionary")
 
         # Run NER to extract entities
         if use_ner:
@@ -482,6 +536,7 @@ class VocabularyManager:
                                                               out_path=building_path)
                         total_parsed += parsed
                         logger.info(f"Chunk {idx + 1}: wrote {parsed} entries")
+                    restore_file_mode(building_path, self.dict_file)
                     os.replace(building_path, self.dict_file)
                 except BaseException:
                     self.vocab.clear()
@@ -515,30 +570,11 @@ class VocabularyManager:
         Returns:
             Number of entries parsed and written
         """
-        import json
-        
         parsed = 0
         terms = []
-        
+
         # Strategy 1: Try to find and parse JSON array or object
-        try:
-            # Look for JSON array first
-            json_array_match = re.search(r'\[\s*\{.*?\}\s*\]', vocab_translated, re.DOTALL)
-            if json_array_match:
-                json_str = json_array_match.group(0)
-                terms = json.loads(json_str)
-                if not isinstance(terms, list):
-                    terms = []
-            else:
-                # Look for JSON object with terms array
-                json_obj_match = re.search(r'\{\s*"terms"\s*:\s*\[.*?\]\s*\}', vocab_translated, re.DOTALL)
-                if json_obj_match:
-                    json_str = json_obj_match.group(0)
-                    obj = json.loads(json_str)
-                    terms = obj.get('terms', []) if isinstance(obj, dict) else []
-        except (json.JSONDecodeError, ValueError) as e:
-            logger.debug(f"JSON parsing failed for chunk {chunk_num}: {e}")
-            pass
+        terms = parse_candidate_json(vocab_translated)
         
         # Strategy 2: If no JSON found, try to extract structured data from markdown/table format
         if not terms:
@@ -630,7 +666,7 @@ class VocabularyManager:
         # Build new lines to append
         new_lines = []
         if chunk_num == 1:
-            new_lines.append(f"\n# --- Translated Terms (Format: source = target, category, gender, notes) ---\n")
+            new_lines.append("\n# --- Translated Terms (Format: source = target, category, gender, notes) ---\n")
         else:
             new_lines.append(f"\n# --- Chunk {chunk_num}/{total_chunks} ---\n")
         
@@ -649,7 +685,7 @@ class VocabularyManager:
             new_lines.append(f"{source} = {buf.getvalue().rstrip()}\n")
             
             # Add to memory
-            key = source.replace(' ', '_').lower()
+            key = _entry_key(source)
             self.vocab[key] = VocabEntry(
                 source=source,
                 target=target,
@@ -716,19 +752,12 @@ class VocabularyManager:
                         continue
                     
                     # Parse comma-separated values: target, category, gender, notes
-                    csv_reader = csv.reader([rest])
-                    try:
-                        row = next(csv_reader)
-                    except StopIteration:
-                        logger.warning(f"Line {line_num}: Empty fields after '=', skipping")
-                        continue
+                    row = next(csv.reader([rest]))
                     
-                    # Ensure we have at least source and target
-                    if len(row) < 1:
-                        logger.warning(f"Line {line_num}: Insufficient fields (need at least target)")
-                        continue
+                    # csv.reader always yields one field for the non-empty part
+                    # after '=', so row[0] is the target of every parsed line
                     
-                    target = row[0].strip() if len(row) > 0 else ""
+                    target = row[0].strip()
                     category = row[1].strip() if len(row) > 1 else ""
                     gender = row[2].strip() if len(row) > 2 else ""
                     notes = row[3].strip() if len(row) > 3 else ""
@@ -750,7 +779,7 @@ class VocabularyManager:
                                        f"'{seen_words[words]}', skipping")
                         continue
                     seen_words[words] = source
-                    key = source.replace(' ', '_').lower()
+                    key = _entry_key(source)
                     vocab[key] = VocabEntry(
                         source=source,
                         target=target,
@@ -829,6 +858,15 @@ class VocabularyManager:
                 candidates = [c for c in candidates
                               if not (c.get('category') == 'TERM' and c['source'] in known)]
         accepted = self._merge_candidates(candidates)
+        # DICT_AUTO_SAVE has nothing to write into without a .dic: the
+        # candidates still reach the prompt and the substitution from memory,
+        # but the user must be told the file is not growing.
+        if accepted and config.dict_auto_save and not os.path.exists(self.dict_file):
+            logger.warning(
+                f"Dictionary: {len(accepted)} candidate(s) accepted, but {self.dict_file} "
+                f"does not exist, so nothing is written to the .dic. Create the dictionary "
+                f"(e.g. app.py --build-dict) to keep them."
+            )
         if accepted and config.dict_auto_save and os.path.exists(self.dict_file):
             updated, added = apply_dictionary_candidates(self.dict_file, accepted, self.source_lang)
             if updated or added:
@@ -844,34 +882,35 @@ class VocabularyManager:
     def _merge_candidates(self, candidates: List[Dict[str, str]]) -> List[Dict[str, str]]:
         """Apply the candidates to self.vocab by the rules of
         apply_dictionary_candidates; return the ones that changed it."""
-        if self._matcher is None:
-            self._matcher = CandidateMatcher(self.source_lang)
-            for key, entry in self.vocab.items():
-                self._matcher.add(entry.source, entry.target, key)
+        with self._lock:
+            if self._matcher is None:
+                self._matcher = CandidateMatcher(self.source_lang)
+                for key, entry in self.vocab.items():
+                    self._matcher.add(entry.source, entry.target, key)
 
-        def add(cand):
-            key = cand['source'].replace(' ', '_').lower()
-            self.vocab[key] = VocabEntry(source=cand['source'], target=cand['target'],
-                                         category=cand.get('category', 'PERSON'),
-                                         gender=cand.get('gender', ''))
-            return key
+            def add(cand):
+                key = _entry_key(cand['source'])
+                self.vocab[key] = VocabEntry(source=cand['source'], target=cand['target'],
+                                             category=cand.get('category', 'PERSON'),
+                                             gender=cand.get('gender', ''))
+                return key
 
-        def set_gender(key, gender):
-            entry = self.vocab.get(key)
-            if entry is None or entry.gender:
-                return False
-            entry.gender = gender
-            if entry.category in _PROMOTED_TO_PERSON:
-                entry.category = 'PERSON'
-            return True
+            def set_gender(key, gender):
+                entry = self.vocab.get(key)
+                if entry is None or entry.gender:
+                    return False
+                entry.gender = gender
+                if entry.category in _PROMOTED_TO_PERSON:
+                    entry.category = 'PERSON'
+                return True
 
-        added, updated = _merge_into(self._matcher, candidates, add, set_gender)
-        accepted = added + updated
-        if accepted:
-            self.session_candidates.extend(accepted)
-            self.matched_terms_cache.clear()
-            self._extract_characters()
-        return accepted
+            added, updated = _merge_into(self._matcher, candidates, add, set_gender)
+            accepted = added + updated
+            if accepted:
+                self.session_candidates.extend(accepted)
+                self.matched_terms_cache.clear()
+                self._extract_characters()
+            return accepted
 
     def get_vocab_for_chunk(self, chunk_text: str, s_idx: int, c_idx: int) -> List[VocabEntry]:
         """
@@ -891,14 +930,20 @@ class VocabularyManager:
             List of matched VocabEntry objects
         """
         cache_key = (s_idx, c_idx)
-        
-        if cache_key in self.matched_terms_cache:
-            matched_keys = self.matched_terms_cache[cache_key]
-            return [self.vocab[k] for k in matched_keys if k in self.vocab]
-        
-        key_by_source = {(entry.source or key.replace('_', ' ')): key for key, entry in self.vocab.items()}
 
-        if not config.ner_opt or not ner_module:
+        # DEF-C2: another worker thread may be merging its candidates into
+        # self.vocab right now. Take a consistent snapshot of the vocabulary
+        # and the cache under the lock, run the (potentially slow) matching
+        # outside it, then publish the result under the lock again.
+        with self._lock:
+            if cache_key in self.matched_terms_cache:
+                matched_keys = self.matched_terms_cache[cache_key]
+                return [self.vocab[k] for k in matched_keys if k in self.vocab]
+
+            key_by_source = {(entry.source or key.replace('_', ' ')): key for key, entry in self.vocab.items()}
+            ner_format = self._vocab_to_ner_format() if (config.ner_opt and ner_module) else None
+
+        if ner_format is None:
             # No spaCy: lexical match only (surface forms + Snowball stems,
             # substring for CJK) — see lexicon.find_terms
             matched = lexicon.find_terms(chunk_text, key_by_source, self.source_lang)
@@ -914,7 +959,7 @@ class VocabularyManager:
                     use_gpu = False
             match_fn = (ner_module.find_matching_words_with_cosine_similarity if use_gpu
                         else ner_module.find_matching_words_with_cosine_similarity_cpu)
-            matched = match_fn(chunk_text, self._vocab_to_ner_format(), self.source_lang)
+            matched = match_fn(chunk_text, ner_format, self.source_lang)
             mode = "GPU" if use_gpu else "CPU"
 
         # Higher-priority entries first (lexicon.term_rank: more words, then
@@ -923,10 +968,11 @@ class VocabularyManager:
         matched = sorted((t for t in matched if t in key_by_source),
                          key=lexicon.term_rank, reverse=True)
         matched_keys = [key_by_source[term] for term in matched]
-        self.matched_terms_cache[cache_key] = matched_keys
 
-        if config.debug:
-            logger.debug(f"Chunk {s_idx}-{c_idx} ({mode}): {len(matched_keys)}/{len(self.vocab)} vocab terms matched")
+        with self._lock:
+            self.matched_terms_cache[cache_key] = matched_keys
+            if config.debug:
+                logger.debug(f"Chunk {s_idx}-{c_idx} ({mode}): {len(matched_keys)}/{len(self.vocab)} vocab terms matched")
 
         return [self.vocab[k] for k in matched_keys]
     

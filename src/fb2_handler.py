@@ -46,7 +46,7 @@ def _read_file_with_encoding_fallback(file_path):
     with open(file_path, 'rb') as f:
         raw = f.read()
     detected = chardet.detect(raw[:10000])
-    encoding = detected.get('encoding', 'windows-1251') or 'windows-1251'
+    encoding = detected.get('encoding') or 'windows-1251'
     logger.info(f"Detected encoding '{encoding}' for {file_path}")
 
     try:
@@ -75,10 +75,9 @@ def parse_xml(file_path: str) -> tuple:
 
     # Find the end of the opening <body> tag
     end_start_body = content.find('>', start_body) + 1
-    end_body = end_body_tag
 
     header = content[:start_body]
-    body = content[end_start_body:end_body]
+    body = content[end_start_body:end_body_tag]
     footer = content[end_body_tag + len('</body>'):]
 
     # Remove namespaces

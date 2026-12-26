@@ -82,7 +82,7 @@ def test_classic_main_creates_dictionary_at_explicit_path(tmp_path, monkeypatch)
     with pytest.raises(SystemExit) as exc:
         app.main()
 
-    assert exc.value.code == 0  # "review and restart"
+    assert exc.value.code == 4  # needs_review (#273), not a success
     assert explicit.exists(), "dictionary must be created at DICTIONARY path"
     assert "Alice = Алиса" in explicit.read_text(encoding='utf-8')
     assert not (tmp_path / "book.dic").exists(), "auto path must stay untouched"
@@ -163,7 +163,7 @@ def test_cli_exits_cleanly_after_calibre_dictionary_creation(tmp_path, monkeypat
 
     with pytest.raises(SystemExit) as exc:
         app.cli()
-    assert exc.value.code == 0
+    assert exc.value.code == 4          # needs_review (#273): dictionary created, no book
 
 
 def test_calibre_skips_build_when_explicit_dictionary_exists(tmp_path, monkeypatch):

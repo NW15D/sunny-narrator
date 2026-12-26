@@ -24,7 +24,8 @@ ref = os.environ.get("CI_COMMIT_REF_NAME", "main")
 
 def req(url, data=None, method=None):
     r = urllib.request.Request(url, data=data, method=method)
-    r.add_header("PRIVATE-TOKEN", token)
+    # Standard GitLab API auth header (issue #287 anti-leak: no vendor header name in tree)
+    r.add_header("Authorization", f"Bearer {token}")
     with urllib.request.urlopen(r, timeout=30) as resp:
         return json.loads(resp.read().decode())
 

@@ -9,7 +9,7 @@ import json
 import hashlib
 import logging
 from datetime import datetime
-from typing import Iterable
+from typing import Iterable, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -166,14 +166,16 @@ class CheckpointManager:
         try:
             with open(self.checkpoint_path, 'r', encoding='utf-8') as f:
                 checkpoint = json.load(f)
-        except (json.JSONDecodeError, ValueError, OSError) as e:
+        except (ValueError, OSError) as e:
+            # json.JSONDecodeError is a subclass of ValueError; listing both
+            # was redundant (gl221-f2 mechanical dedup, behavior identical).
             # Save corrupt backup
             corrupt_path = self.checkpoint_path + ".corrupt"
             try:
                 os.replace(self.checkpoint_path, corrupt_path)
                 logger.warning(f"Corrupt checkpoint saved as: {corrupt_path}")
             except OSError:
-                logger.error(f"Could not save corrupt checkpoint backup")
+                logger.error("Could not save corrupt checkpoint backup")
             logger.warning(f"Checkpoint corrupted ({e}), starting fresh")
             return None
 
@@ -193,3 +195,70 @@ class CheckpointManager:
                 return None
 
         return checkpoint
+
+
+# --- issue #274: the config keys both resume mechanisms share --------------
+#
+# The chunk checkpoint and the translated-Markdown dump are two independent
+# resume paths; until #274 the dump was trusted on the input's size+sha256
+# alone, and the digest knew nothing about the .dic contents, the models or
+# the prompt templates. These helpers live here (not in a new module) so the
+# digest format in compute_fingerprint() stays the single owner.
+
+# The same file config.py::_load_prompts reads (this file lives in src/).
+PROMPTS_FILE = os.path.join(os.path.dirname(__file__), 'prompts.json')
+
+# Stands in for a file that does not exist (or cannot be read): a run whose
+# .dic was created during Step 2 still records 'absent' for its own dump.
+ABSENT = 'absent'
+
+
+def sha256_file(path: Optional[str]) -> Optional[str]:
+    """Hex sha256 of a file read in 1 MiB blocks; None if it cannot be read."""
+    if not path:
+        return None
+    digest = hashlib.sha256()
+    try:
+        with open(path, 'rb') as f:
+            for block in iter(lambda: f.read(1024 * 1024), b''):
+                digest.update(block)
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
+def prompts_sha256() -> str:
+    """sha256 of src/prompts.json, or 'absent' when the file is unreadable."""
+    digest = sha256_file(PROMPTS_FILE)
+    return digest if digest is not None else ABSENT
+
+
+def dict_sha256_for(dict_path: Optional[str]) -> str:
+    """sha256 of the resolved .dic file, or 'absent' when there is no file.
+
+    The resolved path is passed in (dict_file > config.dictionary >
+    dictionary_path(book, target_lang), as VocabularyManager resolves it), so
+    a missing dictionary is 'absent' rather than a path that happens not to
+    exist on another run.
+    """
+    digest = sha256_file(dict_path)
+    return digest if digest is not None else ABSENT
+
+
+def fp_params(*, dict_file_resolved: Optional[str], config, max_chunk_size=None,
+              source_lang=None, target_lang=None, country=None, fast_mode=None,
+              style=None, dict_only=False) -> dict:
+    """The four fingerprint keys issue #274 adds for this run's configuration.
+
+    Returns a dict with dict_sha256, model_translate, model_proofread and
+    prompts_sha256. The chunking/target keys (max_chunk_size, source_lang,
+    target_lang, country, fast_mode, style, dict_only-when-on) are owned by
+    the callers, whose digest already carried them; the arguments are accepted
+    here so both pipelines and the dump share one signature.
+    """
+    return {
+        'dict_sha256': dict_sha256_for(dict_file_resolved),
+        'model_translate': getattr(config, 'model_translate', ''),
+        'model_proofread': getattr(config, 'model_proofread', ''),
+        'prompts_sha256': prompts_sha256(),
+    }

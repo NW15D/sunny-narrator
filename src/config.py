@@ -28,11 +28,57 @@ LANG_CODE_MAP = {
     'spanish': 'es', 'italian': 'it', 'chinese': 'zh', 'japanese': 'ja',
     'dutch': 'nl', 'portuguese': 'pt', 'polish': 'pl', 'ukrainian': 'uk',
     'catalan': 'ca', 'danish': 'da', 'finnish': 'fi', 'swedish': 'sv',
-    'norwegian': 'nb', 'korean': 'ko', 'romanian': 'ro', 'greek': 'el',
+    'korean': 'ko', 'romanian': 'ro', 'greek': 'el',
     'lithuanian': 'lt', 'macedonian': 'mk', 'croatian': 'hr', 'slovenian': 'sl',
     'arabic': 'ar', 'hungarian': 'hu', 'turkish': 'tr', 'indonesian': 'id',
-    'hebrew': 'he', 'czech': 'cs', 'no': 'nb',
+    'hebrew': 'he', 'czech': 'cs',
+    # #224: only languages with >= 10M speakers (total, L2 included) are
+    # registry targets; Norwegian (nb/no, ~5M) left the registry.
+    'vietnamese': 'vi', 'thai': 'th', 'hindi': 'hi', 'malay': 'ms',
 }
+
+
+# Issue #284: the closed allow-list of SOURCE_LANG. The source language picks
+# the NER model and every dictionary check built on it; a language without an
+# official spaCy pipeline silently fell back to the multilingual
+# xx_ent_wiki_sm model, whose NER is not covered by any run.
+# SOURCE_LANGUAGES is Tier A: exactly the 23 languages with an official spaCy
+# pipeline. SOURCE_LANG_NO_GO are registry languages that have none (10).
+SOURCE_LANGUAGES = frozenset({
+    'en', 'ru', 'fr', 'de', 'es', 'it', 'pt', 'pl', 'uk', 'ca', 'da', 'fi',
+    'sv', 'nl', 'ro', 'el', 'lt', 'mk', 'sl', 'hr', 'ja', 'zh', 'ko',
+})
+SOURCE_LANG_NO_GO = frozenset({
+    'ar', 'cs', 'he', 'hi', 'hu', 'id', 'ms', 'th', 'tr', 'vi',
+})
+
+
+def validate_source_language(raw: str) -> str:
+    """Validate SOURCE_LANG and return its ISO 639-1 code.
+
+    `raw` may be a language name ('russian') or an ISO code ('ru'); unset or
+    empty means the default English. A code of SOURCE_LANGUAGES (Tier A, the
+    23 languages with an official spaCy pipeline) is returned as is. A registry
+    language without such a pipeline (SOURCE_LANG_NO_GO) raises ValueError
+    saying that NER would fall back to xx_ent_wiki_sm; any other unknown value
+    raises ValueError too. Both messages list the allowed codes. Config() calls
+    this at startup, so the run fails before any LLM call.
+    """
+    lang = (raw or '').strip().lower()
+    if not lang:
+        lang = 'english'
+    code = LANG_CODE_MAP.get(lang, lang)
+    if code in SOURCE_LANGUAGES:
+        return code
+    allowed = ', '.join(sorted(SOURCE_LANGUAGES))
+    if code in SOURCE_LANG_NO_GO:
+        raise ValueError(
+            f"SOURCE_LANG={raw!r} ({code}): no official spaCy pipeline for {code}; "
+            f"NER would fall back to xx_ent_wiki_sm, which is not covered. "
+            f"Allowed SOURCE_LANG languages (23): {allowed}")
+    raise ValueError(
+        f"Unknown SOURCE_LANG={raw!r}: not a supported source language. "
+        f"Allowed SOURCE_LANG languages (23): {allowed}")
 
 
 # COUNTRY default by target language: the prompts say "for readers in
@@ -40,12 +86,15 @@ LANG_CODE_MAP = {
 # translation "for readers in Russia". Languages spoken in many countries
 # get a neutral "<Language>-speaking countries" (default_country).
 _DEFAULT_COUNTRY = {
-    'ru': 'Россия', 'tr': 'Türkiye', 'de': 'Deutschland', 'fr': 'France', 'es': 'España',
-    'it': 'Italia', 'pt': 'Portugal', 'pl': 'Polska', 'uk': 'Україна', 'nl': 'Nederland',
+    'ru': 'Россия', 'tr': 'Türkiye', 'de': 'Deutschland', 'fr': 'France',
+    # #224: the default is the norm of the majority of speakers - Spanish
+    # defaults to México, not España (pt already Brasil, zh already 中国).
+    'it': 'Italia', 'pt': 'Brasil', 'pl': 'Polska', 'uk': 'Україна', 'nl': 'Nederland',
     'ja': '日本', 'ko': '대한민국', 'zh': '中国', 'cs': 'Česko', 'hu': 'Magyarország',
     'ro': 'România', 'el': 'Ελλάδα', 'fi': 'Suomi', 'sv': 'Sverige', 'da': 'Danmark',
-    'nb': 'Norge', 'lt': 'Lietuva', 'hr': 'Hrvatska', 'sl': 'Slovenija', 'mk': 'Северна Македонија',
+    'lt': 'Lietuva', 'hr': 'Hrvatska', 'sl': 'Slovenija', 'mk': 'Северна Македонија',
     'he': 'ישראל', 'id': 'Indonesia', 'ca': 'Catalunya',
+    'es': 'México', 'vi': 'Việt Nam', 'th': 'ไทย', 'hi': 'भारत', 'ms': 'Malaysia',
 }
 
 
@@ -55,13 +104,34 @@ def default_country(target_lang: str) -> str:
     return _DEFAULT_COUNTRY.get(code) or f"{lang.capitalize()}-speaking countries"
 
 
+_country_warned = False
+_locale_warned = False
+
+# #224: a language whose norms split by country gets a second one-time note
+# naming the default norm and the alternative: the run already picked one, and
+# a reader of the log must see which (rather than infer it from COUNTRY).
+_LOCALE_NORMS = {
+    'pt': ('Brazilian', 'European Portugal'),
+    'es': ('Latin American', 'España'),
+    'zh': ('Simplified', 'Traditional'),
+}
+
+
 class Config:
     def __init__(self, env_path: str = None):
-        if env_path:
-            load_dotenv(env_path)
-        else:
-            config_dir = Path(__file__).resolve().parent.parent
-            load_dotenv(config_dir / ".env")
+        # SUNNY_NO_PROJECT_ENV keeps the test suite off the machine's live .env:
+        # on the machine that translates the project .env is the production
+        # config (PARALLEL_STAGES=2, DEBUG=1, ...), and pytest must see the code
+        # defaults, not that. Checked in the real environment before the file is
+        # read, so the file cannot disable its own reading; any non-empty value
+        # ('0' included) skips. tests/conftest.py sets it before src.config is
+        # first imported; tests/test_dotenv_isolation.py pins both directions.
+        if not os.environ.get('SUNNY_NO_PROJECT_ENV'):
+            if env_path:
+                load_dotenv(env_path)
+            else:
+                config_dir = Path(__file__).resolve().parent.parent
+                load_dotenv(config_dir / ".env")
 
         # Translation API (translate model)
         self.api_key_translate = os.getenv('API_KEY_TRANSLATE', os.getenv('API_KEY', ''))
@@ -120,6 +190,10 @@ class Config:
         # via --dictionary (see app.py argparse block).
         self.dictionary = os.getenv('DICTIONARY', '') or None
         self.source_lang = os.getenv('SOURCE_LANG', 'english')
+        # Issue #284: fail fast before the nermodel resolution and any network
+        # or LLM path when SOURCE_LANG is not a Tier A language (the value is
+        # kept as the user wrote it; TARGET_LANG is not restricted).
+        validate_source_language(self.source_lang)
         self.target_lang = os.getenv('TARGET_LANG', 'russian')
         
         # Mapping for default nermodel based on source_lang (largest non-transformer models) for dictionary
@@ -140,7 +214,6 @@ class Config:
             "danish": "da_core_news_lg", "da": "da_core_news_lg",
             "finnish": "fi_core_news_lg", "fi": "fi_core_news_lg",
             "swedish": "sv_core_news_lg", "sv": "sv_core_news_lg",
-            "norwegian": "nb_core_news_lg", "nb": "nb_core_news_lg",
             "korean": "ko_core_news_lg", "ko": "ko_core_news_lg",
             "romanian": "ro_core_news_lg", "ro": "ro_core_news_lg",
             "greek": "el_core_news_lg", "el": "el_core_news_lg",
@@ -163,6 +236,17 @@ class Config:
         # the reviewed .dic stays as the user left it.
         self.dict_auto_save = os.getenv('DICT_AUTO_SAVE', 'false').lower() in ['true', '1', 't', 'on', 'yes']
         self.country = os.getenv('COUNTRY') or default_country(self.target_lang)
+        global _country_warned, _locale_warned
+        # #224: which norm the run got, when the language has two live ones
+        # and COUNTRY did not say - the chosen default is a guess otherwise.
+        _locale_code = (LANG_CODE_MAP.get(self.target_lang.lower(), self.target_lang.lower())
+                        or '').split('-')[0]
+        if not os.getenv('COUNTRY') and _locale_code in _LOCALE_NORMS and not _locale_warned:
+            _locale_warned = True   # every module builds its own Config()
+            _default_norm, _alt_norm = _LOCALE_NORMS[_locale_code]
+            logger.warning(
+                f"default locale {_default_norm} ({_locale_code}) in use; alternative "
+                f"{_alt_norm} - set COUNTRY to pick it explicitly.")
         
         # Determine default model from mapping if not specified in ENV
         # A language without its own spaCy pipeline (Turkish, Hungarian,
@@ -246,7 +330,7 @@ class Config:
             with open(prompts_path, 'r', encoding='utf-8') as f:
                 return json.load(f)
         except Exception as e:
-            if hasattr(self, 'debug') and self.debug:
+            if self.debug:
                 print(f"Error loading prompts: {e}")
             return {}
 

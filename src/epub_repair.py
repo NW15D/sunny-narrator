@@ -118,18 +118,19 @@ def _get_xhtml_files_from_opf(zf: zipfile.ZipFile, opf_path: str) -> List[str]:
 def _validate_xml(content: bytes, context: str) -> List[str]:
     """Validate XML content."""
     errors = []
+    # lxml's XMLParser has no settable `recover` attribute after
+    # construction (it's constructor-only and raises AttributeError on
+    # assignment), so build a strict (non-recovering) parser directly
+    # instead of mutating the one from get_safe_xml_parser(). The parser is
+    # built before the try so the except branch always has its error_log.
+    parser = etree.XMLParser(
+        resolve_entities=False,
+        no_network=True,
+        dtd_validation=False,
+        huge_tree=False,
+        recover=False,  # strict mode for validation
+    )
     try:
-        # lxml's XMLParser has no settable `recover` attribute after
-        # construction (it's constructor-only and raises AttributeError on
-        # assignment), so build a strict (non-recovering) parser directly
-        # instead of mutating the one from get_safe_xml_parser().
-        parser = etree.XMLParser(
-            resolve_entities=False,
-            no_network=True,
-            dtd_validation=False,
-            huge_tree=False,
-            recover=False,  # strict mode for validation
-        )
         etree.fromstring(content, parser)
     except etree.XMLSyntaxError as e:
         for error in e.error_log:

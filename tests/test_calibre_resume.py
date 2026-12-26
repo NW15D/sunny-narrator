@@ -40,7 +40,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 import src.calibre_pipeline as cp
 import src.vocabulary_manager as vm
-from src.checkpoint_manager import CheckpointManager
+from src.checkpoint_manager import CheckpointManager, compute_fingerprint
 
 
 def _install_mocks(monkeypatch, *, translate=None, build_output=None, validate_ok=True):
@@ -94,6 +94,20 @@ def _dump_paths(tmp_path, name="book", lang_marker="ru"):
         f"{stem}_{lang_marker}.translated.md",
         f"{stem}_{lang_marker}.meta.json",
     )
+
+
+def _prod_dump_fingerprint(input_path, target_lang="russian"):
+    """The fingerprint run_pipeline writes into a dump (issue #274), computed
+    through the same builder the production code uses."""
+    source_lang = cp.config.source_lang
+    country = (cp.config.country if target_lang == cp.config.target_lang
+               else cp.default_country(target_lang))
+    max_chunk_size = cp._default_max_chunk_size()
+    params = cp._resume_fp_params(
+        max_chunk_size=max_chunk_size, source_lang=source_lang,
+        target_lang=target_lang, country=country, fast_mode=False,
+        style='text', dict_only=False, book_path=str(input_path), dict_file=None)
+    return compute_fingerprint((), **params)
 
 
 # ---------------------------------------------------------------------------
@@ -317,7 +331,8 @@ def test_without_fresh_reuses_a_fresh_dump(tmp_path, monkeypatch):
         content = input_path.read_bytes()
         json.dump({"metadata": {"title": "Book"}, "translation_stats": {},
                    "input": {"size": len(content),
-                             "sha256": _hl.sha256(content).hexdigest()}}, f)
+                             "sha256": _hl.sha256(content).hexdigest()},
+                   "fingerprint": _prod_dump_fingerprint(input_path)}, f)
     newer = os.path.getmtime(str(input_path)) + 10
     os.utime(dump_path, (newer, newer))
 
@@ -368,3 +383,99 @@ def test_replaced_input_with_same_mtime_breaks_dump_reuse(tmp_path, monkeypatch)
     assert translate_mock_2.call_count == 1, (
         "a replaced input (same size, same mtime, different sha256) must "
         "discard the dump and translate again, not reuse the old translation")
+
+
+# ---------------------------------------------------------------------------
+# 8. issue #274: the dump carries the config fingerprint of its run
+# ---------------------------------------------------------------------------
+
+def _left_dump_after_crash(cp_mod, monkeypatch, input_path, **pipeline_kw):
+    """Run 1 translates and dumps, then build_output crashes so the dump stays."""
+    translate_mock, _ = _install_mocks(monkeypatch)
+
+    def _crash(*a, **kw):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(cp_mod, 'build_output', MagicMock(side_effect=_crash))
+    with pytest.raises(RuntimeError):
+        cp_mod.run_pipeline(str(input_path), output_format="epub", **pipeline_kw)
+    assert translate_mock.call_count == 1
+    return translate_mock
+
+
+def test_dump_records_the_config_fingerprint(tmp_path, monkeypatch):
+    input_path = tmp_path / "book.epub"
+    input_path.write_bytes(b"fake")
+    _, _, meta_path = _dump_paths(tmp_path)
+
+    _left_dump_after_crash(cp, monkeypatch, input_path, target_lang="russian")
+    payload = json.loads(open(meta_path, encoding='utf-8').read())
+    assert payload.get('fingerprint') == _prod_dump_fingerprint(input_path)
+
+
+def test_fast_mode_dump_is_not_reused_by_a_full_run(tmp_path, monkeypatch):
+    """The reported clobber: a FAST_TRANS run leaves a draft dump behind, and
+    the next full run skipped Steps 1-3 and built the book from the draft."""
+    input_path = tmp_path / "book.epub"
+    input_path.write_bytes(b"fake")
+
+    _left_dump_after_crash(cp, monkeypatch, input_path, target_lang="russian",
+                           fast_mode=True)
+
+    _install_mocks(monkeypatch)
+    cp.run_pipeline(str(input_path), output_format="epub", target_lang="russian",
+                    skip_validation=True)
+    assert cp.translate_chunks.call_count == 1, (
+        "a dump written in fast mode must not be reused by a full run")
+
+
+def test_reuse_dump_forces_reuse_despite_a_fingerprint_mismatch(tmp_path, monkeypatch):
+    input_path = tmp_path / "book.epub"
+    input_path.write_bytes(b"fake")
+
+    _left_dump_after_crash(cp, monkeypatch, input_path, target_lang="russian",
+                           fast_mode=True)
+
+    _install_mocks(monkeypatch)
+    cp.run_pipeline(str(input_path), output_format="epub", target_lang="russian",
+                    skip_validation=True, reuse_dump=True)
+    assert cp.translate_chunks.call_count == 0
+
+
+def test_dict_content_change_blocks_reuse(tmp_path, monkeypatch):
+    """The fingerprint is not only the mode: editing the .dic also invalidates."""
+    input_path = tmp_path / "book.epub"
+    input_path.write_bytes(b"fake")
+    dic = tmp_path / "book.dic"
+    dic.write_text("Alice = Алиса, PERSON, f,\n", encoding='utf-8')
+
+    _left_dump_after_crash(cp, monkeypatch, input_path, target_lang="russian")
+    dic.write_text("Alice = Алиса, PERSON, f,\nBob = Боб, PERSON, m,\n",
+                   encoding='utf-8')
+
+    _install_mocks(monkeypatch)
+    cp.run_pipeline(str(input_path), output_format="epub", target_lang="russian",
+                    skip_validation=True)
+    assert cp.translate_chunks.call_count == 1
+
+
+def test_legacy_dump_without_fingerprint_is_not_reused(tmp_path, monkeypatch):
+    input_path = tmp_path / "book.epub"
+    input_path.write_bytes(b"fake")
+    _, dump_path, meta_path = _dump_paths(tmp_path)
+    import hashlib as _hl
+
+    with open(dump_path, 'w', encoding='utf-8') as f:
+        f.write("stale translation")
+    content = input_path.read_bytes()
+    with open(meta_path, 'w', encoding='utf-8') as f:
+        json.dump({"metadata": {"title": "Book"}, "translation_stats": {},
+                   "input": {"size": len(content),
+                             "sha256": _hl.sha256(content).hexdigest()}}, f)
+    newer = os.path.getmtime(str(input_path)) + 10
+    os.utime(dump_path, (newer, newer))
+
+    translate_mock, _ = _install_mocks(monkeypatch)
+    cp.run_pipeline(str(input_path), output_format="epub", target_lang="russian",
+                    skip_validation=True)
+    assert translate_mock.call_count == 1

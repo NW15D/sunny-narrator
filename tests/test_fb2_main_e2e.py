@@ -470,6 +470,6 @@ def test_first_run_creates_the_dictionary_and_stops(book, run_main, monkeypatch)
 
     with pytest.raises(SystemExit) as exc:
         run_main(book, translate=no_llm)
-    assert exc.value.code == 0
+    assert exc.value.code == 4   # needs_review: dictionary created, no book
     assert (book.parent / 'book.dic').exists()
     assert not _outputs(book.parent, 'fb2') and not _outputs(book.parent, 'epub')

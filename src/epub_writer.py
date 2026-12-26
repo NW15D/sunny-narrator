@@ -15,7 +15,7 @@ import html
 import logging
 import re
 import uuid
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, cast
 
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 from ebooklib import epub
@@ -32,7 +32,7 @@ _NOTES_TITLE = {
     'ru': 'Примечания', 'uk': 'Примітки', 'tr': 'Notlar', 'de': 'Anmerkungen', 'fr': 'Notes',
     'es': 'Notas', 'pt': 'Notas', 'it': 'Note', 'pl': 'Przypisy', 'nl': 'Noten', 'cs': 'Poznámky',
     'zh': '注释', 'ja': '注', 'ko': '주석', 'en': 'Notes', 'hu': 'Jegyzetek', 'ro': 'Note',
-    'sv': 'Noter', 'da': 'Noter', 'nb': 'Noter', 'fi': 'Huomautukset', 'el': 'Σημειώσεις',
+    'sv': 'Noter', 'da': 'Noter', 'fi': 'Huomautukset', 'el': 'Σημειώσεις',   # #224: nb dropped
     'he': 'הערות', 'ar': 'ملاحظات', 'id': 'Catatan', 'ca': 'Notes', 'hr': 'Bilješke',
     'sl': 'Opombe', 'lt': 'Pastabos', 'mk': 'Белешки',
 }
@@ -141,8 +141,12 @@ def _load_images(footer: str) -> Dict[str, dict]:
         if not image_id:
             continue
         try:
+            # `Exception` narrowed to `ValueError` (issue #221 mechanical pass):
+            # the only call that can raise is base64.b64decode on a str — it
+            # signals every malformed input via binascii.Error, a ValueError
+            # subclass (verified on bs4/py3.13 and with the test payload).
             data = base64.b64decode(re.sub(r'\s+', '', m.group(2)))
-        except Exception as e:
+        except ValueError as e:
             logger.warning(f"Skipping image {image_id}: bad base64 ({e})")
             continue
         content_type = sniff_image_type(data, attrs.get('content-type', ''))
@@ -373,6 +377,10 @@ class _Converter:
             if getattr(tag, 'decomposed', False):
                 continue
             name = tag.name
+            # find_all(True) returns tags only; bs4's stubs type it as
+            # PageElement (Tag | NavigableString), so narrow it for the
+            # attribute reads/writes below (#232).
+            tag = cast(Tag, tag)
             classes = [tag['class']] if tag.get('class') else []
 
             if name == 'title':
@@ -380,6 +388,7 @@ class _Converter:
                 if lvl is not None:
                     tag.name = f'h{min(lvl, 6)}'
                     for i, p in enumerate(tag.find_all('p', recursive=False)):
+                        p = cast(Tag, p)  # same stub widening as above (#232)
                         if i:
                             p.insert_before(soup.new_tag('br'))
                         p.name = 'span'
@@ -574,7 +583,11 @@ def create_epub_from_fb2(header: str, body: str, footer: str, output_path: str) 
         book.add_item(chapter)
         chapters.append(chapter)
 
-    book.toc = _toc_items(toc, [0]) or chapters
+    # Dead fallback removed (issue #221 mechanical pass): `conv.pages` is
+    # non-empty here (raised above otherwise) and every page contributes at
+    # least one `toc` node (flush/flush_front/notes-append all add one),
+    # _toc_items returns one item per node, so the list is never empty.
+    book.toc = _toc_items(toc, [0])
     book.add_item(epub.EpubNcx())
     book.add_item(epub.EpubNav())
     book.spine = (['cover'] if cover_id else []) + [('nav', 'no')] + chapters
@@ -589,6 +602,12 @@ def create_epub_from_fb2(header: str, body: str, footer: str, output_path: str) 
         print(f"  Files: {len(chapters)}")
         print(f"  Images: {len(images)}")
 
+    # except Exception narrowed to ImportError (issue #221 mechanical pass):
+    # validate_epub_structure wraps its whole body in try/except Exception and
+    # returns the error list, so it cannot raise; the only reachable failure
+    # here is importing the module/symbol (missing epub_repair or lxml ->
+    # ImportError, which also covers ModuleNotFoundError/AttributeError-free
+    # from-import failures).
     try:
         from .epub_repair import validate_epub
         errors = validate_epub(epub_path)
@@ -596,7 +615,7 @@ def create_epub_from_fb2(header: str, body: str, footer: str, output_path: str) 
             logger.warning(f"EPUB validation warnings: {len(errors)}")
             for error in errors[:3]:
                 logger.warning(f"  {error}")
-    except Exception as e:
+    except ImportError as e:
         if config.debug:
             print(f"EPUB validation warning: {e}")
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sunny-narrator"
-version = "2.9"
+version = "2.13.0+lossy"
 description = "AI-powered book translation tool (FB2/EPUB/TXT/DOCX/PDF)"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -15,6 +15,8 @@ dependencies = [
     "icecream==2.1.10",
     "python-dotenv==1.2.2",
     "openai==2.30.0",
+    # imported directly by src/utils.py (also an openai dependency)
+    "httpx==0.28.1",
     "numpy==2.2.6",
     "tiktoken==0.12.0",
     "langchain-text-splitters==1.1.1",
@@ -23,13 +25,16 @@ dependencies = [
     "scikit-learn==1.7.2",
     # >=4.9.3 is the first release shipping cp312 wheels; the old ==4.8.0
     # pin forced a source build (and a libxml2/libxslt toolchain) on any
-    # Python newer than 3.11.
-    # lxml 6.2.0 breaks BeautifulSoup('xml'): xlink-prefixed attributes
-    # (FB2's l:href) parse as plain, un-namespaced href and the declaration
-    # is dropped on re-serialization, so translated books get schema-invalid
-    # <image href=...> and broken cover lookups (#202). Keep the cap until
-    # bs4/lxml resolve this upstream; tests/test_lxml_xlink_compat.py guards it.
-    "lxml>=4.9.3,<6.2",
+    # Python newer than 3.11. No ceiling since #205: the writer was fixed for
+    # lxml 6.2 instead of the dependency being held below it. The ceiling
+    # existed because lxml 6.2.0 stopped filling `nsmap` in the parser-target
+    # API, so bs4 4.14.3 lost xmlns/xmlns:l when round-tripping the unfinished
+    # header fragment `parse_xml` produces, and every FB2 came out with a
+    # namespace-less <FictionBook>. The header writer now completes the
+    # fragment and works on the document tree (src/xml_utils.py:
+    # _load_header/_dump_header), where `Element.nsmap` behaves the same from
+    # 4.9 to 6.2.
+    "lxml>=4.9.3",
     "more-itertools==8.10.0",
     "joblib==1.5.3",
     "EbookLib==0.20",

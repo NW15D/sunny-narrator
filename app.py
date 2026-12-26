@@ -45,7 +45,8 @@ from src.vocabulary_manager import get_vocabulary_manager, DictionaryCreatedSign
 from src.character_registry import get_character_registry, reset_character_registry
 from src.epub_writer import create_epub_from_fb2
 from src.xml_utils import IMAGE_EXTENSIONS, sniff_image_type
-from src.checkpoint_manager import CHECKPOINT_VERSION, compute_fingerprint
+from src.checkpoint_manager import (CHECKPOINT_VERSION, compute_fingerprint,
+                                    fp_params as _fp_params)
 from src.fb2_structure import (
     close_dangling_sections,
     sanitize_translated_chunk,
@@ -887,6 +888,11 @@ def main(fresh: bool = False):
 
     # Identifies this exact chunk list. Computed before the resume block below,
     # which slices `chunks` down to the unprocessed tail.
+    # Issue #274: the dictionary contents, both models and the prompt templates
+    # join the digest through fp_params — same keys as the Calibre pipeline.
+    _classic_dict = config.dictionary or os.path.join(
+        os.path.dirname(myfile),
+        f"{os.path.splitext(os.path.basename(myfile))[0]}.dic")
     checkpoint_fingerprint = compute_fingerprint(
         (c['chunk'] for c in chunks),
         max_chunk_size=config.max_len_chunk,
@@ -894,6 +900,17 @@ def main(fresh: bool = False):
         target_lang=config.target_lang,
         # The temp file holds the open tags of this exact section tree
         section_tree=json.dumps([[m['open_tag'], m['depth'], m['chunks']] for m in section_meta]),
+        **_fp_params(
+            dict_file_resolved=_classic_dict,
+            config=config,
+            max_chunk_size=config.max_len_chunk,
+            source_lang=config.source_lang,
+            target_lang=config.target_lang,
+            country=config.country,
+            fast_mode=config.fast_trans,
+            style='xml',
+            dict_only=False,
+        ),
     )
 
     # 4. Translate
@@ -968,8 +985,10 @@ def main(fresh: bool = False):
             engine.vocab_manager.restore_session_candidates(engine.pending_session_terms)
             print(f"Vocabulary loaded: {len(vocab)} entries")
         except DictionaryCreatedSignal as e:
+            # The dictionary was created for manual review and the book was not
+            # translated: not a success (needs_review).
             print(f"\n📖 {e}")
-            sys.exit(0)
+            sys.exit(4)
 
     # Process chunks if any remain, or content was already loaded from temp file above
     if chunks:
@@ -1105,6 +1124,10 @@ def cli():
     parser.add_argument('--fresh', action='store_true',
                         help='Ignore any existing translation checkpoint (and, for '
                              'DOCX/EPUB/PDF, the translated dump) and translate from scratch')
+    parser.add_argument('--reuse-dump', action='store_true',
+                        help='Reuse the translated-Markdown dump even when the mode, '
+                             'dictionary, models or prompts changed since it was '
+                             'written (DOCX/EPUB/PDF)')
     # Explicit vocabulary file — both pipelines
     parser.add_argument('--dictionary', type=str, default=None,
                         help='Explicit path to the .dic vocabulary file to use for '
@@ -1252,6 +1275,7 @@ def cli():
                 fresh=args.fresh,
                 dict_file=config.dictionary,
                 stats_out=stats,
+                reuse_dump=args.reuse_dump,
             )
             print(f"\n✓ Pipeline complete: {output_path}")
 
@@ -1267,9 +1291,10 @@ def cli():
                 output_path=output_path,
             )
         except DictionaryCreatedSignal as e:
-            # Same as the classic pipeline: stop so the new .dic can be reviewed
+            # Same as the classic pipeline: the dictionary was created for manual
+            # review, the book was not translated — not a success (needs_review)
             print(f"\n📖 {e}")
-            sys.exit(0)
+            sys.exit(4)
         except Exception as e:
             print(f"\n✗ Pipeline failed: {e}")
             import traceback

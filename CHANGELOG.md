@@ -2,6 +2,23 @@
 
 All notable changes to Sunny Narrator.
 
+## v2.13.0 community (2026-12-25)
+
+The unified community release: the public line (v2.10–v2.12) joined with bug fixes and prompt fixes ported from the main line — 36 commits over the baseline `9ddb9be` (the previous community sync, #202).
+
+The community branch carries bug fixes and prompt fixes only — no new production features: embeddings/reranker/judge/QE scoring, quality gates, quality reports and post-edit DOCX with annotations are not included here.
+
+### Fixed
+- FB2 header writer: lxml 6.2 namespace declarations, mixed-content whitespace, unrootable headers and closer detection (port 28bf3a2, #287; port 4ab5a38, #287; port 7aab0c2, #287; port 631fc92, #287).
+- XML/FB2 mechanical cleanups: `<p>`-tag detection, header dump, encoding fallback and error log formatting (port e2e3265, #287; port ce25aeb, #287).
+- Hy-MT3 native translate branch: model gate, glossary dialect, full language names (port d8f6027, #287; port 292d4c0, #287); the native prompt is reachable at `JSON_MODE=true`, arm routing and per-call `sys_not_promt` (port 2e69fd2, #287; port a3415cf, #287); `user_hunyuan` speaks the Hy-MT3 reference wording (port d8f6027, #287); the skipped SYNOPSIS result carries the PROOFREAD role (port e039503, #287).
+- Language registry (#224 slice): vi/th/hi/ms in, Norwegian out, es default México, locale norm warning (port fa31cba, #287); the source-language allow-list with fail-fast validation (port 2a8ec14, #287).
+- Synopsis: a placeholder translation is not a lost candidate (port e609281, #287).
+- Dictionary: `parse_candidate_json` + `DICT_AUTO_SAVE` warning (port 687c4b4, #287); an RLock around shared `VocabularyManager` state (port 4cf9027, #287; port c169697, #287); a rewritten `.dic` keeps its file mode (port 4fe543c, #287); vocabulary manager cleanups (port b0da2a5, #287).
+- Build and resume: escape solo numbered paragraphs and strip leading prompt labels before pandoc (port 1e4e5cb, #287); unified config-fingerprint for dump/checkpoint reuse (port 967aeff, #287); dictionary-creation exits `rc=4` (needs_review) in both pipelines (port 8cda04f, #287; port e7ff2ef, #287).
+- Config and tests: `SUNNY_NO_PROJECT_ENV` keeps the suite off a live `.env` (port bcddfce, #287); `httpx` declared as a direct dependency (port 247fd59, #287) and pinned by a test (port 49db73b, #287).
+- Mechanical cleanups: pyright real defects (port b42872c, #287); #221 slices (port 130e18f, #287; port 0805c94, #287; port 3b5dc02, #287; port 7a096b5, #287; port b42c657, #287); lint (port e207a09, #287); utils cleanup (port 6a89c82, #287).
+
 ## v2.9.x community (lossy branch, issue #202)
 
 The community branch carries the main-line reliability fixes without the quality-scoring stack (no embeddings/reranker/judge/QE, quality gates or reports, no post-edit DOCX with annotations):

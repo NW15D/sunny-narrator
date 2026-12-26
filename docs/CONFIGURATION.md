@@ -1,7 +1,7 @@
 # Configuration Guide — Complete Parameter Reference
 
-**Version:** 2.9  
-**Updated:** 2026-10-10
+**Version:** 2.13.0-lossy  
+**Updated:** 2026-12-25
 
 ---
 
