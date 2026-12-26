@@ -11,7 +11,6 @@ Three holes, all of them silent corruption of the output rather than a crash:
 * DEF-C5 — a failed checkpoint save was swallowed: resume protection was
   lost without a single signal in the summary.
 """
-import json
 import os
 import sys
 from unittest.mock import patch

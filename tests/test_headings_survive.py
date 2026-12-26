@@ -19,7 +19,6 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
-import pytest  # noqa: E402
 
 from src import utils as u  # noqa: E402
 from src.p_tags_processor import post_process_p_tags  # noqa: E402

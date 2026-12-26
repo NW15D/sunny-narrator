@@ -1,11 +1,9 @@
 """#224: the language registry — four new codes in, Norwegian out, and the
 default locale of a split-norm language is named in the log."""
-import json
 import logging
 import os
 import sys
 
-import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
